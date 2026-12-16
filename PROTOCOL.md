@@ -23,13 +23,15 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      "role": "control",
      "clientId": "<persistent-uuid>",
      "clientName": "<DESKTOP-NAME>",
-     "version": "0.2.0",
+     "version": "1.0.0",
      "screenWidth": 2560,
      "screenHeight": 1440,
-     "devicePixelRatio": 1.0
+     "devicePixelRatio": 1.0,
+     "codecs": ["hevc", "h264"]
    }
    ```
    - `screenWidth` and `screenHeight` MUST be the target monitor's **true physical pixels** (e.g. `2560x1440`, `1920x1080`, `3840x2160`), NOT DPI-scaled logical units.
+   - `codecs` (optional): supported decoders in preference order (`"hevc"`, `"h264"`). If omitted, Mac defaults to `"h264"`.
 2. Mac replies with a challenge:
    ```json
    {
@@ -110,7 +112,8 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
    ```json
    {
      "type": "video_config",
-     "codec": "avc1.640033",
+     "codec": "hvc1.1.6.L150.90",
+     "codecType": "hevc",
      "width": 2560,
      "height": 1440,
      "fps": 60,
@@ -118,7 +121,8 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      "control": true
    }
    ```
-   Mac may also send `{"type":"stream_options","audio":true,"control":true}` over the video socket when toggled live.
+   - `codecType`: `"hevc"` or `"h264"` (omitted in v1/v2.0 → infer `"h264"` when `codec` starts with `"avc1"` or `"hevc"` when `"hvc1"`/`"hev1"`).
+   - Mac may also send `{"type":"stream_options","audio":true,"control":true}` over the video socket when toggled live.
 3. **Binary Frames (Mac → Windows) — 13-byte Big-Endian Header:**
    Byte `0` bit 7 (`0x80`) distinguishes Video (`0`) vs Audio (`1`).
 
@@ -128,7 +132,7 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
    | 0 | 1 | `uint8` | Flags: bit 0 (`0x01`) = keyframe (IDR) |
    | 1 | 8 | `uint64 BE` | Monotonic timestamp in microseconds |
    | 9 | 4 | `uint32 BE` | Monotonic frame sequence number |
-   | 13 | N | `bytes` | H.264 Annex B NAL units (`00 00 00 01 ...`). Keyframes prepend `00 00 00 01 <SPS> 00 00 00 01 <PPS>` before IDR. |
+   | 13 | N | `bytes` | Annex B NAL units (`00 00 00 01 ...`). H.264 keyframes prepend `SPS + PPS`; HEVC keyframes prepend `VPS + SPS + PPS` before IDR. |
 
    **Audio Frame (`byte[0] == 0x80`):**
    | Offset | Size | Type | Meaning |

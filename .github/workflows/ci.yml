@@ -9,34 +9,32 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
     runs-on: windows-latest
-    env:
-      DOTNET_NOLOGO: "1"
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: 8.0.x
+          targets: x86_64-pc-windows-msvc
 
-      - name: Restore
-        run: |
-          dotnet restore tests/DeskBeam.Tests/DeskBeam.Tests.csproj
-          dotnet restore src/DeskBeam/DeskBeam.csproj
+      - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: dotnet test tests/DeskBeam.Tests/DeskBeam.Tests.csproj -c Release --no-restore --logger "console;verbosity=normal"
+        run: cargo test --workspace --locked
 
-      - name: Publish DeskBeam-win-x64.exe
+      - name: Build DeskBeam-win-x64.exe
         shell: pwsh
         run: |
-          dotnet publish src/DeskBeam/DeskBeam.csproj -c Release -o publish --no-restore
+          cargo build --release --locked --bin DeskBeam
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item publish/DeskBeam.exe dist/DeskBeam-win-x64.exe
-          Get-Item dist/DeskBeam-win-x64.exe | Format-List Name, Length
+          Copy-Item target/release/DeskBeam.exe dist/DeskBeam-win-x64.exe
+          $size = (Get-Item dist/DeskBeam-win-x64.exe).Length
+          "DeskBeam-win-x64.exe: $size bytes ({0:N2} MB)" -f ($size / 1MB)
 
       - uses: actions/upload-artifact@v4
         with:

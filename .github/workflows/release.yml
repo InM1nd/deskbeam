@@ -6,18 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release, e.g. 0.1.0 (tag v<version> is created)"
+        description: "Version to release, e.g. 1.0.0 (tag v<version> is created; must equal the version in Cargo.toml)"
         required: true
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   release:
     runs-on: windows-latest
-    env:
-      DOTNET_NOLOGO: "1"
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -33,22 +33,30 @@ jobs:
           $v = "$v".Trim()
           if ($v.StartsWith("v") -or $v.StartsWith("V")) { $v = $v.Substring(1) }
           if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Invalid version '$v' (expected MAJOR.MINOR.PATCH[-pre])" }
+          # The app compares GitHub's tag with its own CARGO_PKG_VERSION: they must match, or the
+          # updater would offer this release forever.
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($cargo -ne $v) { throw "Tag version '$v' does not match Cargo.toml workspace version '$cargo'. Bump [workspace.package] version first." }
           "VERSION=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "Releasing $v"
 
-      - uses: actions/setup-dotnet@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: 8.0.x
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: dotnet test tests/DeskBeam.Tests/DeskBeam.Tests.csproj -c Release
+        run: cargo test --workspace --locked
 
-      - name: Publish
+      - name: Build
         shell: pwsh
         run: |
-          dotnet publish src/DeskBeam/DeskBeam.csproj -c Release -o publish "-p:Version=${{ steps.ver.outputs.VERSION }}"
+          cargo build --release --locked --bin DeskBeam
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item publish/DeskBeam.exe dist/DeskBeam-win-x64.exe
+          Copy-Item target/release/DeskBeam.exe dist/DeskBeam-win-x64.exe
+          $size = (Get-Item dist/DeskBeam-win-x64.exe).Length
+          "DeskBeam-win-x64.exe: $size bytes ({0:N2} MB)" -f ($size / 1MB)
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh

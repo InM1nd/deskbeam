@@ -1,23 +1,12 @@
-# .NET build output
-bin/
-obj/
-publish/
+# Rust build output
+target/
 dist/
-artifacts/
-TestResults/
-*.user
-*.suo
-*.userprefs
-*.rsuser
+
+# Editors
 .vs/
 .vscode/
 .idea/
 *.swp
-
-# NuGet
-*.nupkg
-packages/
-project.lock.json
 
 # Windows / macOS
 Thumbs.db

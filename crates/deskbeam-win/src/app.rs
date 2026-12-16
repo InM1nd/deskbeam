@@ -1,0 +1,375 @@
+//! The tray application: a hidden window owning the tray icon, the UI event queue drain, and the glue
+//! between network events, the viewer, dialogs and the updater.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use deskbeam_core::endpoint::Endpoint;
+use deskbeam_core::icon::TrayState;
+use tokio::sync::mpsc::UnboundedSender;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::network::{self, Discovery, NetCmd};
+use crate::storage::{self, Store};
+use crate::tray::{self, Tray};
+use crate::ui::{self, Status, UiEvent, WM_APP_EVENT, WM_TRAY};
+use crate::updater::{self, UpdateInfo};
+use crate::{dialogs, display, video, viewer};
+
+const CLASS: PCWSTR = w!("DeskBeamApp");
+const UPDATE_TIMER: usize = 1;
+
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+enum BalloonAction {
+    OpenPair,
+    InstallUpdate(UpdateInfo),
+}
+
+struct App {
+    store: Arc<Store>,
+    disc: Arc<Discovery>,
+    net: UnboundedSender<NetCmd>,
+    rt: tokio::runtime::Runtime,
+    tray: Tray,
+    status: Status,
+    status_text: String,
+    pending_pair: Option<Endpoint>,
+    balloon_action: Option<BalloonAction>,
+    update_busy: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+pub fn run() {
+    let hwnd = unsafe {
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
+        let _ = InitCommonControlsEx(&icc);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::SeqCst);
+        // A real (never shown) top-level window, so it also receives TaskbarCreated after Explorer restarts.
+        match CreateWindowExW(WINDOW_EX_STYLE::default(), CLASS, w!("DeskBeam"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, GetModuleHandleW(None).unwrap_or_default(), None) {
+            Ok(h) => h,
+            Err(e) => {
+                storage::log(&format!("app: cannot create the main window: {e}"));
+                return;
+            }
+        }
+    };
+    ui::set_app_hwnd(hwnd);
+    storage::log(&format!("DeskBeam {} starting", crate::VERSION));
+
+    let store = Store::load();
+    storage::refresh_autostart();
+    let codecs = video::probe_codecs();
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            storage::log(&format!("app: tokio runtime: {e}"));
+            return;
+        }
+    };
+    let disc = Discovery::start();
+    let net = network::start(&rt, store.clone(), disc.clone(), codecs);
+    let tray = Tray::new(hwnd);
+
+    let cfg = store.get();
+    if cfg.paired_macs.is_empty() {
+        ui::post(UiEvent::OpenPairDialog); // first run: guide straight to pairing
+    }
+    if cfg.auto_update_check {
+        unsafe {
+            SetTimer(hwnd, UPDATE_TIMER, 15_000, None);
+        }
+    }
+    APP.with(|a| {
+        *a.borrow_mut() = Some(App {
+            store,
+            disc,
+            net,
+            rt,
+            tray,
+            status: Status::Searching,
+            status_text: "Starting…".into(),
+            pending_pair: None,
+            balloon_action: None,
+            update_busy: false,
+        })
+    });
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if dialogs::is_dialog_message(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    // Shutdown: tell the Mac the viewer is gone before the sockets close.
+    if viewer::is_open() {
+        viewer::close(false);
+        with(|a| {
+            let _ = a.net.send(NetCmd::ViewerClosed);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
+        let App { rt, tray, .. } = app;
+        drop(tray);
+        rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    }
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Handles queued events and deferred jobs; nested calls (from inside a handler) leave the work to the outer loop.
+fn drain() {
+    loop {
+        if APP.with(|a| a.try_borrow_mut().is_err()) {
+            return;
+        }
+        if let Some(job) = ui::pop_deferred() {
+            job();
+            continue;
+        }
+        let Some(ev) = ui::pop_event() else { return };
+        with(|a| a.handle(ev));
+    }
+}
+
+fn tray_state(s: Status) -> TrayState {
+    match s {
+        Status::Streaming => TrayState::Streaming,
+        Status::Connected => TrayState::Connected,
+        _ => TrayState::Disconnected,
+    }
+}
+
+fn quit() {
+    unsafe { PostQuitMessage(0) };
+}
+
+impl App {
+    fn balloon(&mut self, title: &str, text: &str, action: Option<BalloonAction>) {
+        self.balloon_action = action;
+        self.tray.balloon(title, text, false);
+    }
+
+    fn open_pair(&self) {
+        dialogs::open_pair(self.net.clone(), self.disc.discovered(), self.pending_pair.clone());
+    }
+
+    fn check_updates(&mut self, interactive: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.rt.spawn(async move {
+            let result = updater::check().await;
+            ui::post(UiEvent::UpdateChecked { interactive, result });
+        });
+    }
+
+    fn handle(&mut self, ev: UiEvent) {
+        match ev {
+            UiEvent::Status(status, text) => {
+                self.status = status;
+                self.tray.update(tray_state(status), &text);
+                self.status_text = text;
+            }
+            UiEvent::PairingRequired { name, endpoint, notify } => {
+                dialogs::pair_pending(&endpoint);
+                self.pending_pair = Some(endpoint);
+                if notify && !dialogs::pair_open() {
+                    self.balloon(&format!("Pair with {name}"), "Click here and enter the 6-digit code shown on your Mac.", Some(BalloonAction::OpenPair));
+                }
+            }
+            UiEvent::PairResult { ok, message } => {
+                if ok {
+                    self.pending_pair = None;
+                }
+                dialogs::pair_result(ok, &message);
+            }
+            UiEvent::Discovered(list) => dialogs::pair_update_list(list),
+            UiEvent::StreamStarted(info) => {
+                let cfg = self.store.get();
+                let monitor = display::preferred(cfg.preferred_monitor.as_deref());
+                viewer::open(info, self.rt.handle(), &self.store, &monitor);
+            }
+            UiEvent::StreamStopped => viewer::close(false),
+            UiEvent::StreamOptions { audio, control } => viewer::apply_options(audio, control),
+            UiEvent::VideoConfig { codec, width, height } => viewer::on_video_config(codec, width, height),
+            UiEvent::ViewerClosed => {
+                let _ = self.net.send(NetCmd::ViewerClosed);
+            }
+            UiEvent::Menu(cmd) => match cmd {
+                tray::CMD_PAIR => self.open_pair(),
+                tray::CMD_SETTINGS => dialogs::open_settings(self.store.clone()),
+                tray::CMD_FILL => {
+                    if !viewer::toggle_fill() {
+                        self.store.update(|c| c.fill_mode = !c.fill_mode);
+                    }
+                }
+                tray::CMD_UPDATES => self.check_updates(true),
+                tray::CMD_QUIT => quit(),
+                _ => {}
+            },
+            UiEvent::TrayDoubleClick => {
+                if viewer::is_open() {
+                    viewer::bring_to_front();
+                } else if self.store.get().paired_macs.is_empty() || self.status == Status::PairingRequired {
+                    self.open_pair();
+                } else {
+                    dialogs::open_settings(self.store.clone());
+                }
+            }
+            UiEvent::BalloonClicked => match self.balloon_action.take() {
+                Some(BalloonAction::OpenPair) => self.open_pair(),
+                Some(BalloonAction::InstallUpdate(info)) => prompt_install(info),
+                None => {}
+            },
+            UiEvent::SettingsSaved { monitor_changed, connection_changed } => {
+                if monitor_changed {
+                    let _ = self.net.send(NetCmd::DisplayInfo);
+                }
+                if connection_changed {
+                    let _ = self.net.send(NetCmd::Reconnect);
+                }
+            }
+            UiEvent::CheckForUpdates { interactive } => self.check_updates(interactive),
+            UiEvent::UpdateChecked { interactive, result } => {
+                self.update_busy = false;
+                match result {
+                    Err(e) => {
+                        if interactive {
+                            ui::defer(move || {
+                                ui::message_box(None, &format!("Could not check for updates:\n{e}"), MB_ICONWARNING | MB_OK);
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        if interactive {
+                            ui::defer(|| {
+                                ui::message_box(None, &format!("DeskBeam {} is up to date.", crate::VERSION), MB_ICONINFORMATION | MB_OK);
+                            });
+                        }
+                    }
+                    Ok(Some(info)) => {
+                        if interactive {
+                            prompt_install(info);
+                        } else {
+                            let title = format!("DeskBeam {} is available", info.version);
+                            self.balloon(&title, "Click here to install the update.", Some(BalloonAction::InstallUpdate(info)));
+                        }
+                    }
+                }
+            }
+            UiEvent::InstallUpdate(info) => {
+                if self.update_busy {
+                    return;
+                }
+                self.update_busy = true;
+                self.tray.update(tray_state(self.status), &format!("Downloading DeskBeam {}…", info.version));
+                self.rt.spawn(async move {
+                    let result = updater::download(&info).await;
+                    ui::post(UiEvent::UpdateDownloaded(result));
+                });
+            }
+            UiEvent::UpdateDownloaded(result) => {
+                self.update_busy = false;
+                self.tray.update(tray_state(self.status), &self.status_text.clone());
+                match result.and_then(|path| updater::launch_swap(&path)) {
+                    Ok(()) => quit(),
+                    Err(e) => ui::defer(move || {
+                        ui::message_box(None, &format!("The update failed:\n{e}"), MB_ICONERROR | MB_OK);
+                    }),
+                }
+            }
+            UiEvent::OpenPairDialog => self.open_pair(),
+            UiEvent::Notify(text) => self.tray.balloon("DeskBeam", &text, true),
+            UiEvent::ViewerPrefs { fill, muted } => self.store.update(|c| {
+                c.fill_mode = fill;
+                c.muted = muted;
+            }),
+        }
+    }
+}
+
+/// Yes/No prompt (modal, so it runs deferred outside the app borrow).
+fn prompt_install(info: UpdateInfo) {
+    ui::defer(move || {
+        let text = format!(
+            "DeskBeam {} is available (you have {}).\n\nDownload and install it now? DeskBeam will restart.",
+            info.version,
+            crate::VERSION
+        );
+        if ui::message_box(None, &text, MB_ICONINFORMATION | MB_YESNO) == IDYES {
+            ui::post(UiEvent::InstallUpdate(info));
+        }
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_EVENT => {
+            drain();
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            match lparam.0 as u32 {
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    if let Some((status, fill)) = with(|a| (a.status_text.clone(), a.store.get().fill_mode)) {
+                        let cmd = tray::show_menu(hwnd, &status, fill);
+                        if cmd != 0 {
+                            ui::post(UiEvent::Menu(cmd));
+                        }
+                    }
+                }
+                WM_LBUTTONDBLCLK => ui::post(UiEvent::TrayDoubleClick),
+                NIN_BALLOONUSERCLICK => ui::post(UiEvent::BalloonClicked),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == UPDATE_TIMER => {
+            let _ = KillTimer(hwnd, UPDATE_TIMER);
+            ui::post(UiEvent::CheckForUpdates { interactive: false });
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                quit();
+            }
+            LRESULT(0)
+        }
+        _ if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            with(|a| a.tray.add());
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+

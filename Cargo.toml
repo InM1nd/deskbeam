@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/deskbeam-core", "crates/deskbeam-win"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/InM1nd/deskbeam"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,164 @@
+//! Notification-area icon (drawn in code, one per connection state), tooltip, balloons and the context menu.
+
+use deskbeam_core::icon::{self, TrayState};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{BOOL, HWND, POINT, WPARAM, LPARAM};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+};
+
+use crate::ui::WM_TRAY;
+
+pub const CMD_PAIR: u32 = 101;
+pub const CMD_SETTINGS: u32 = 102;
+pub const CMD_FILL: u32 = 103;
+pub const CMD_UPDATES: u32 = 104;
+pub const CMD_QUIT: u32 = 105;
+
+fn copy_wide(dst: &mut [u16], text: &str) {
+    let w: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
+    dst[..w.len()].copy_from_slice(&w);
+    dst[w.len()] = 0;
+}
+
+/// 32×32 premultiplied ARGB icon via CreateIconIndirect.
+fn make_icon(state: TrayState) -> HICON {
+    const SIZE: i32 = 32;
+    let pixels = icon::render(state, SIZE as u32);
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIZE,
+                biHeight: -SIZE, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(color) = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { return HICON::default() };
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+        let mask_bits = vec![0u8; (SIZE * SIZE / 8) as usize]; // all-zero AND mask: alpha channel decides
+        let mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let info = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color);
+        let _ = DeleteObject(mask);
+        icon
+    }
+}
+
+pub struct Tray {
+    hwnd: HWND,
+    icons: [HICON; 3],
+    state: TrayState,
+    tip: String,
+}
+
+fn index(s: TrayState) -> usize {
+    match s {
+        TrayState::Disconnected => 0,
+        TrayState::Connected => 1,
+        TrayState::Streaming => 2,
+    }
+}
+
+impl Tray {
+    pub fn new(hwnd: HWND) -> Tray {
+        let icons = [make_icon(TrayState::Disconnected), make_icon(TrayState::Connected), make_icon(TrayState::Streaming)];
+        let tray = Tray { hwnd, icons, state: TrayState::Disconnected, tip: "DeskBeam".into() };
+        tray.add();
+        tray
+    }
+
+    fn data(&self) -> NOTIFYICONDATAW {
+        let mut d = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: self.icons[index(self.state)],
+            ..Default::default()
+        };
+        copy_wide(&mut d.szTip, &self.tip);
+        d
+    }
+
+    /// Also called when Explorer restarts (TaskbarCreated).
+    pub fn add(&self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &self.data());
+        }
+    }
+
+    pub fn update(&mut self, state: TrayState, tip: &str) {
+        self.state = state;
+        self.tip = format!("DeskBeam — {tip}");
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.data());
+        }
+    }
+
+    pub fn balloon(&self, title: &str, text: &str, quiet: bool) {
+        let mut d = self.data();
+        d.uFlags |= NIF_INFO;
+        d.dwInfoFlags = if quiet { NIIF_INFO | NIIF_NOSOUND } else { NIIF_INFO };
+        copy_wide(&mut d.szInfoTitle, title);
+        copy_wide(&mut d.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
+
+    pub fn remove(&self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.remove();
+        for i in self.icons {
+            unsafe {
+                let _ = DestroyIcon(i);
+            }
+        }
+    }
+}
+
+/// Shows the context menu at the cursor and returns the chosen command (0 = dismissed). Modal: call it
+/// outside every state borrow.
+pub fn show_menu(hwnd: HWND, status: &str, fill: bool) -> u32 {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, &HSTRING::from(status));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PAIR as usize, &HSTRING::from("Pair with Mac…"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, &HSTRING::from("Settings…"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let fill_flags = if fill { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, fill_flags, CMD_FILL as usize, &HSTRING::from("Fit / Fill: Fill (Ctrl+Alt+F)"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATES as usize, &HSTRING::from("Check for Updates…"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, &HSTRING::from("Quit DeskBeam"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd); // otherwise the menu doesn't close when clicking elsewhere
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as u32
+    }
+}

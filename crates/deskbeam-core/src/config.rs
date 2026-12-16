@@ -1,0 +1,166 @@
+//! `%LOCALAPPDATA%\DeskBeam\config.json`. Key names are camelCase and identical to DeskBeam 0.x
+//! (.NET `JsonSerializerDefaults.Web`), so an update keeps every pairing.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairedMac {
+    pub device_id: String,
+    pub device_name: String,
+    /// Base64 of the DPAPI (CurrentUser, no entropy) protected UTF-8 sharedSecret.
+    pub encrypted_secret: String,
+    pub last_host: Option<String>,
+    /// Kept as i32 like 0.x wrote it: an out-of-range value must not make the whole file unreadable.
+    pub last_port: i32,
+}
+
+impl Default for PairedMac {
+    fn default() -> Self {
+        PairedMac { device_id: String::new(), device_name: String::new(), encrypted_secret: String::new(), last_host: None, last_port: 0 }
+    }
+}
+
+impl PairedMac {
+    pub fn last_endpoint(&self) -> Option<(String, u16)> {
+        let host = self.last_host.as_deref().filter(|h| !h.is_empty())?;
+        let port = u16::try_from(self.last_port).ok().filter(|p| *p > 0)?;
+        Some((host.to_string(), port))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Config {
+    /// Persistent client UUID sent as clientId in hello/auth/pair.
+    pub client_id: String,
+    pub paired_macs: Vec<PairedMac>,
+    /// Optional manual `host[:port]` (networks where mDNS is blocked, Tailscale, ...).
+    pub manual_host: Option<String>,
+    /// `\\.\DISPLAYn` device name of the viewer monitor; None = primary.
+    #[serde(rename = "preferredMonitorDeviceName")]
+    pub preferred_monitor: Option<String>,
+    pub start_fullscreen: bool,
+    /// Default scaling: false = Fit (letterbox), true = Fill (crop).
+    pub fill_mode: bool,
+    /// Remote control: Windows Ctrl is sent as Mac Cmd (and Win as Ctrl).
+    pub swap_ctrl_cmd: bool,
+    pub auto_update_check: bool,
+    pub muted: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            client_id: new_client_id(),
+            paired_macs: Vec::new(),
+            manual_host: None,
+            preferred_monitor: None,
+            start_fullscreen: true,
+            fill_mode: false,
+            swap_ctrl_cmd: false,
+            auto_update_check: true,
+            muted: false,
+        }
+    }
+}
+
+pub fn new_client_id() -> String {
+    uuid::Uuid::new_v4().hyphenated().to_string()
+}
+
+impl Config {
+    /// Always returns a valid config: a fresh one for empty/corrupt JSON.
+    pub fn from_json(json: &str) -> Config {
+        let mut c: Config = serde_json::from_str(json).unwrap_or_default();
+        if uuid::Uuid::parse_str(&c.client_id).is_err() {
+            c.client_id = new_client_id();
+        }
+        c.paired_macs.retain(|m| !m.device_id.is_empty());
+        if c.manual_host.as_deref().is_some_and(|h| h.trim().is_empty()) {
+            c.manual_host = None;
+        }
+        c
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("config serializes")
+    }
+
+    pub fn find_paired(&self, device_id: &str) -> Option<&PairedMac> {
+        self.paired_macs.iter().find(|m| m.device_id.eq_ignore_ascii_case(device_id))
+    }
+
+    pub fn find_paired_mut(&mut self, device_id: &str) -> Option<&mut PairedMac> {
+        self.paired_macs.iter_mut().find(|m| m.device_id.eq_ignore_ascii_case(device_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Literal config written by DeskBeam 0.2.0 (C#).
+    const V020: &str = r#"{
+  "clientId": "6f1c1e9e-6a55-4a8e-9a49-0c2a3b4c5d6e",
+  "pairedMacs": [
+    {
+      "deviceId": "0a1b2c3d4e5f",
+      "deviceName": "MacBook Pro",
+      "encryptedSecret": "AQAAANCMnd8BFdERjHoAwE/Cl+s=",
+      "lastHost": "192.168.1.42",
+      "lastPort": 57820
+    },
+    { "deviceId": "", "deviceName": "broken", "encryptedSecret": "", "lastHost": null, "lastPort": 0 }
+  ],
+  "manualHost": null,
+  "preferredMonitorDeviceName": "\\\\.\\DISPLAY2",
+  "startFullscreen": false,
+  "autoUpdateCheck": true,
+  "swapCtrlCmd": true
+}"#;
+
+    #[test]
+    fn reads_v020_config() {
+        let c = Config::from_json(V020);
+        assert_eq!(c.client_id, "6f1c1e9e-6a55-4a8e-9a49-0c2a3b4c5d6e");
+        assert_eq!(c.paired_macs.len(), 1);
+        let m = c.find_paired("0A1B2C3D4E5F").unwrap();
+        assert_eq!(m.device_name, "MacBook Pro");
+        assert_eq!(m.encrypted_secret, "AQAAANCMnd8BFdERjHoAwE/Cl+s=");
+        assert_eq!(m.last_endpoint(), Some(("192.168.1.42".to_string(), 57820)));
+        assert_eq!(c.preferred_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert!(!c.start_fullscreen);
+        assert!(c.swap_ctrl_cmd);
+        assert!(c.auto_update_check);
+        assert!(!c.fill_mode);
+        assert!(!c.muted);
+    }
+
+    #[test]
+    fn round_trips_with_same_keys() {
+        let c = Config::from_json(V020);
+        let json = c.to_json();
+        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted"] {
+            assert!(json.contains(&format!("\"{key}\"")), "missing {key}");
+        }
+        assert_eq!(Config::from_json(&json), c);
+    }
+
+    #[test]
+    fn corrupt_or_empty_gives_fresh_config() {
+        for j in ["", "nope", "[]", r#"{"clientId":"not-a-uuid"}"#] {
+            let c = Config::from_json(j);
+            assert!(uuid::Uuid::parse_str(&c.client_id).is_ok());
+            assert!(c.start_fullscreen && c.auto_update_check);
+            assert!(c.paired_macs.is_empty());
+        }
+    }
+
+    #[test]
+    fn bad_port_does_not_lose_pairing() {
+        let c = Config::from_json(r#"{"pairedMacs":[{"deviceId":"abc","lastHost":"h","lastPort":70000}]}"#);
+        assert_eq!(c.paired_macs.len(), 1);
+        assert_eq!(c.paired_macs[0].last_endpoint(), None);
+    }
+}
