@@ -2,7 +2,7 @@ using DeskBeam.Core;
 
 namespace DeskBeam;
 
-/// <summary>Monitor, fullscreen, autostart, manual Mac address, paired Macs, updates.</summary>
+/// <summary>Monitor, fullscreen, autostart, remote-control keys, manual Mac address, paired Macs, updates.</summary>
 internal sealed class SettingsDialog : Form
 {
     private sealed record MonitorItem(string? DeviceName, string Label)
@@ -28,6 +28,7 @@ internal sealed class SettingsDialog : Form
     };
     private readonly CheckBox _fullscreen;
     private readonly CheckBox _autostart;
+    private readonly CheckBox _swapCtrlCmd;
     private readonly CheckBox _autoUpdate;
     private readonly TextBox _manualHost = Theme.MakeTextBox("empty = automatic (Bonjour)");
     private readonly ListBox _paired = Theme.MakeListBox();
@@ -59,6 +60,7 @@ internal sealed class SettingsDialog : Form
         int width = Theme.Px(this, 460);
         _fullscreen = Theme.MakeCheckBox("Open viewer in fullscreen", cfg.StartFullscreen);
         _autostart = Theme.MakeCheckBox("Start DeskBeam with Windows", ConfigStore.IsAutostartEnabled());
+        _swapCtrlCmd = Theme.MakeCheckBox("Remote control: swap Ctrl ↔ Cmd (Ctrl+C = Cmd+C)", cfg.SwapCtrlCmd);
         _autoUpdate = Theme.MakeCheckBox("Check for updates automatically", cfg.AutoUpdateCheck);
         _paired.Height = Theme.Px(this, 90);
         _manualHost.Text = cfg.ManualHost ?? string.Empty;
@@ -70,7 +72,8 @@ internal sealed class SettingsDialog : Form
         int index = 1, selected = 0;
         foreach (var screen in Screen.AllScreens)
         {
-            string label = $"Display {index}: {screen.Bounds.Width}×{screen.Bounds.Height}" + (screen.Primary ? " (primary)" : "");
+            var size = Native.GetPhysicalMonitorSize(screen);
+            string label = $"Display {index}: {size.Width}×{size.Height}" + (screen.Primary ? " (primary)" : "");
             if (string.Equals(screen.DeviceName, cfg.PreferredMonitorDeviceName, StringComparison.OrdinalIgnoreCase)) selected = index;
             _monitor.Items.Add(new MonitorItem(screen.DeviceName, label));
             index++;
@@ -95,6 +98,7 @@ internal sealed class SettingsDialog : Form
         layout.Controls.Add(_monitor);
         layout.Controls.Add(_fullscreen);
         layout.Controls.Add(_autostart);
+        layout.Controls.Add(_swapCtrlCmd);
 
         layout.Controls.Add(Theme.MakeLabel("Mac address override (IP:port or Tailscale name)", muted: true));
         layout.Controls.Add(_manualHost);
@@ -146,6 +150,7 @@ internal sealed class SettingsDialog : Form
 
         cfg.PreferredMonitorDeviceName = monitor;
         cfg.StartFullscreen = _fullscreen.Checked;
+        cfg.SwapCtrlCmd = _swapCtrlCmd.Checked;
         cfg.AutoUpdateCheck = _autoUpdate.Checked;
         cfg.ManualHost = manual.Length > 0 ? manual : null;
         _store.RemovePairedMacs(_removedDeviceIds); // also saves

@@ -20,6 +20,9 @@ public sealed class AppConfig
 
     public bool AutoUpdateCheck { get; set; } = true;
 
+    /// <summary>Remote control: send Windows Ctrl as Mac Cmd (and Win as Ctrl), so Ctrl+C / Ctrl+V act as Cmd+C / Cmd+V.</summary>
+    public bool SwapCtrlCmd { get; set; }
+
     public PairedMac? FindPaired(string? deviceId) =>
         string.IsNullOrEmpty(deviceId)
             ? null

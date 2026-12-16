@@ -58,6 +58,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _client.StatusChanged += (status, text) => Post(() => OnStatusChanged(status, text));
         _client.StreamStarted += info => Post(() => OnStreamStarted(info));
         _client.StreamStopped += () => Post(OnStreamStopped);
+        _client.StreamOptionsChanged += (audio, control) => Post(() => _viewer?.ApplyStreamOptions(audio, control));
         _client.PairingRequired += (name, host, port) => Post(() => OnPairingRequired(name));
 
         ConfigStore.RefreshAutostartPath();
@@ -87,11 +88,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
             ?? all[0];
     }
 
-    /// <summary>Physical pixel size (PerMonitorV2) and scale of the viewer monitor, for hello / display_info.</summary>
+    /// <summary>
+    /// True physical pixel size (current display mode, e.g. 2560×1440) and scale of the viewer monitor, for hello /
+    /// display_info. Called from the control loop thread.
+    /// </summary>
     private DisplayInfo GetDisplayInfo()
     {
         var screen = PreferredScreen();
-        return new DisplayInfo(screen.Bounds.Width, screen.Bounds.Height, Native.GetScale(screen));
+        var size = Native.GetPhysicalMonitorSize(screen);
+        return new DisplayInfo(size.Width, size.Height, Native.GetScale(screen));
     }
 
     // ------------------------------------------------------------------ control events
@@ -123,7 +128,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        var viewer = new ViewerForm(_server, info, PreferredScreen(), _store.Config.StartFullscreen);
+        var viewer = new ViewerForm(_server, info, PreferredScreen(), _store.Config.StartFullscreen, _store.Config.SwapCtrlCmd);
         viewer.UserClosed += () => _ = _client.SendViewerClosedAsync();
         viewer.FormClosed += (_, _) =>
         {

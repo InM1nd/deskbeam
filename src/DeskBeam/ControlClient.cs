@@ -15,9 +15,9 @@ internal enum ConnectionStatus
 
 internal sealed record StreamStartInfo(
     string Host, int WsPort, string SessionToken, string MacName,
-    string Mode, string Codec, double Fps, int Width, int Height)
+    string Mode, string Codec, double Fps, int Width, int Height, bool Audio, bool Control)
 {
-    /// <summary>Video channel URL: control host + wsPort from stream_start (Protocol v1 §3.1).</summary>
+    /// <summary>Video channel URL: control host + wsPort from stream_start (Protocol v2 §3.1).</summary>
     public Uri VideoUri => new MacEndpoint(Host, WsPort, null, null, "video").WebSocketUri;
 }
 
@@ -67,6 +67,9 @@ internal sealed class ControlClient : IDisposable
     public event Action<ConnectionStatus, string>? StatusChanged;
     public event Action<StreamStartInfo>? StreamStarted;
     public event Action? StreamStopped;
+
+    /// <summary>stream_options (audio, control) while streaming; null = unchanged.</summary>
+    public event Action<bool?, bool?>? StreamOptionsChanged;
 
     /// <summary>(macName, host, port) of a Mac that is reachable but not paired with this PC yet.</summary>
     public event Action<string, string, int>? PairingRequired;
@@ -457,12 +460,17 @@ internal sealed class ControlClient : IDisposable
                 int wsPort = msg.WsPort is > 0 and <= 65535 ? msg.WsPort.Value : s.Target.Port;
                 var info = new StreamStartInfo(
                     s.Target.Host, wsPort, msg.SessionToken, s.DeviceName ?? s.Target.Host,
-                    msg.Mode ?? "mirror", msg.Codec ?? "h264", msg.Fps ?? 60, msg.Width ?? 0, msg.Height ?? 0);
+                    msg.Mode ?? "mirror", msg.Codec ?? "h264", msg.Fps ?? 60, msg.Width ?? 0, msg.Height ?? 0,
+                    msg.Audio ?? false, msg.Control ?? false);
                 s.Streaming = true;
                 SetStatus(ConnectionStatus.Streaming, $"Streaming from {info.MacName}");
                 StreamStarted?.Invoke(info);
                 break;
             }
+
+            case MessageTypes.StreamOptions:
+                if (s.Streaming) StreamOptionsChanged?.Invoke(msg.Audio, msg.Control);
+                break;
 
             case MessageTypes.StreamStop:
                 if (s.Streaming)

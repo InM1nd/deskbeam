@@ -1,17 +1,17 @@
-# DeskBeam Wire Protocol v1
+# DeskBeam Wire Protocol v2 (Backwards-Compatible with v1)
 
-DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweight Windows tray receiver over LAN (or Tailscale) for 1-click low-latency screen sharing.
+DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweight Windows tray receiver over LAN (or Tailscale) for 1-click low-latency screen sharing, extended virtual display, system audio, and remote mouse/keyboard control.
 
 ## 1. Discovery & Transport
 
 - **Bonjour / mDNS service type:** `_deskbeam._tcp` (domain `local.`)
 - **TXT record keys:**
-  - `v=1`
+  - `v=1` (kept `v=1` for discovery compatibility across v1/v2)
   - `name=<Mac display name>`
   - `id=<12-char lowercase hex Mac device ID>`
-- **Default port:** `57820` (falls back to OS-assigned port if busy; actual port is published via Bonjour SRV and shown in Mac UI for manual fallback).
-- **Single WebSocket server:** `ws://<mac-host>:<port>/`
-  - All connections are initiated **from Windows → Mac** (avoids Windows Firewall inbound prompts).
+- **Default port:** `57820` (falls back to OS-assigned port if busy).
+- **Single WebSocket server:** `ws://<mac-host>:<port>/` with `TCP_NODELAY` enabled.
+  - All connections are initiated **from Windows → Mac** (no Windows Firewall inbound rules).
   - First JSON text frame determines the connection role: `"control"` or `"video"`.
 
 ## 2. Control Channel (`role: "control"`)
@@ -23,12 +23,13 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      "role": "control",
      "clientId": "<persistent-uuid>",
      "clientName": "<DESKTOP-NAME>",
-     "version": "0.1.0",
+     "version": "0.2.0",
      "screenWidth": 2560,
      "screenHeight": 1440,
      "devicePixelRatio": 1.0
    }
    ```
+   - `screenWidth` and `screenHeight` MUST be the target monitor's **true physical pixels** (e.g. `2560x1440`, `1920x1080`, `3840x2160`), NOT DPI-scaled logical units.
 2. Mac replies with a challenge:
    ```json
    {
@@ -40,45 +41,14 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
    }
    ```
 3. **Authentication (already paired):**
-   - Windows computes `hmac = HMAC-SHA256(key = UTF8(sharedSecret), message = UTF8(nonce))` as lowercase hex.
-   - Windows sends:
-     ```json
-     {
-       "type": "auth",
-       "hmac": "<64-char-lowercase-hex>",
-       "clientId": "<persistent-uuid>",
-       "clientName": "<DESKTOP-NAME>"
-     }
-     ```
-   - Mac verifies `hmac` against the stored `sharedSecret` for `clientId`:
-     - On success → `{"type":"auth_ok","deviceId":"...","deviceName":"..."}`
-     - On failure → `{"type":"auth_required","pairingActive":true|false}`
+   - `hmac = HMAC-SHA256(key = UTF8(sharedSecret), message = UTF8(nonce))` (lowercase hex).
+   - Windows sends `{"type":"auth","hmac":"...","clientId":"...","clientName":"..."}`.
+   - Mac replies `{"type":"auth_ok","deviceId":"...","deviceName":"..."}` or `{"type":"auth_required","pairingActive":true|false}`.
 4. **First-time Pairing (6-digit code):**
-   - Mac generates a 6-digit numeric code (valid 5 minutes) and displays it in UI.
-   - Windows sends:
-     ```json
-     {
-       "type": "pair",
-       "code": "482913",
-       "clientId": "<persistent-uuid>",
-       "clientName": "<DESKTOP-NAME>"
-     }
-     ```
-   - On success, Mac generates a random 32-byte `sharedSecret` (64 lowercase hex chars), persists `(clientId, clientName, sharedSecret)`, clears the one-time code, and replies:
-     ```json
-     {
-       "type": "pair_ok",
-       "sharedSecret": "<64-char-lowercase-hex>",
-       "deviceId": "<12-char-hex>",
-       "deviceName": "<MacBook Name>"
-     }
-     ```
-   - Connection is now authenticated (no separate `auth` needed for this session).
-   - On invalid/expired code → `{"type":"pair_error","reason":"Invalid or expired pairing code"}`
+   - Windows sends `{"type":"pair","code":"482913","clientId":"...","clientName":"..."}`.
+   - Mac replies `{"type":"pair_ok","sharedSecret":"<64-hex>","deviceId":"...","deviceName":"..."}` or `{"type":"pair_error","reason":"..."}`.
 5. **Keepalive:**
-   - Windows sends `{"type":"ping","ts":1700000000000}` every 5s.
-   - Mac replies `{"type":"pong","ts":1700000000000}`.
-   - If no `pong` within 15s, Windows closes and reconnects with backoff (1s → 2s → 5s).
+   - Windows sends `{"type":"ping","ts":1700000000000}` every 5s; Mac replies `{"type":"pong","ts":1700000000000}`.
 6. **Display Info Update (Windows → Mac):**
    ```json
    {
@@ -98,20 +68,33 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
        "mode": "mirror",
        "codec": "h264",
        "fps": 60,
-       "width": 1920,
-       "height": 1080
+       "width": 2560,
+       "height": 1440,
+       "audio": true,
+       "control": true
+     }
+     ```
+     - `mode`: `"mirror"` or `"extend"` (virtual second display matching Windows monitor resolution).
+     - `audio`: boolean (whether Mac is streaming system audio).
+     - `control`: boolean (whether Mac accepts remote mouse/keyboard input).
+   - **Mac → Windows (Live Options Update mid-stream):**
+     ```json
+     {
+       "type": "stream_options",
+       "audio": true,
+       "control": false
      }
      ```
    - **Mac → Windows (Stop):**
      ```json
      { "type": "stream_stop" }
      ```
-   - **Windows → Mac (User closed viewer window / pressed Esc):**
+   - **Windows → Mac (User closed viewer):**
      ```json
      { "type": "viewer_closed" }
      ```
 
-## 3. Video Channel (`role: "video"`)
+## 3. Video + Audio + Input Channel (`role: "video"`)
 
 1. Windows WebView2 viewer connects to `ws://<mac-host>:<wsPort>/` and sends:
    ```json
@@ -123,29 +106,58 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      "height": 1440
    }
    ```
-2. Mac validates `sessionToken`. If invalid, closes the socket. If valid, binds this socket as the active video viewer, forces an immediate IDR keyframe, and sends a text frame:
+2. Mac validates `sessionToken` and sends `video_config` (and re-sends on resolution/codec change):
    ```json
    {
      "type": "video_config",
-     "codec": "avc1.640032",
-     "width": 1920,
-     "height": 1080,
-     "fps": 60
+     "codec": "avc1.640033",
+     "width": 2560,
+     "height": 1440,
+     "fps": 60,
+     "audio": true,
+     "control": true
    }
    ```
-   - `codec` is derived from the actual H.264 SPS NAL unit bytes `sps[1..3]` formatted as `avc1.%02x%02x%02x`.
-3. **Binary Video Frames (Mac → Windows):**
-   Each WebSocket binary message contains ONE complete H.264 access unit in **Annex B** format prefixed by a **13-byte big-endian header**:
+   Mac may also send `{"type":"stream_options","audio":true,"control":true}` over the video socket when toggled live.
+3. **Binary Frames (Mac → Windows) — 13-byte Big-Endian Header:**
+   Byte `0` bit 7 (`0x80`) distinguishes Video (`0`) vs Audio (`1`).
 
+   **Video Frame (`(byte[0] & 0x80) == 0`):**
    | Offset | Size | Type | Meaning |
    |---|---|---|---|
    | 0 | 1 | `uint8` | Flags: bit 0 (`0x01`) = keyframe (IDR) |
    | 1 | 8 | `uint64 BE` | Monotonic timestamp in microseconds |
    | 9 | 4 | `uint32 BE` | Monotonic frame sequence number |
-   | 13 | N | `bytes` | H.264 Annex B NAL units (`00 00 00 01 ...`). Keyframes MUST prepend `00 00 00 01 <SPS> 00 00 00 01 <PPS>` before `00 00 00 01 <IDR>`. |
+   | 13 | N | `bytes` | H.264 Annex B NAL units (`00 00 00 01 ...`). Keyframes prepend `00 00 00 01 <SPS> 00 00 00 01 <PPS>` before IDR. |
+
+   **Audio Frame (`byte[0] == 0x80`):**
+   | Offset | Size | Type | Meaning |
+   |---|---|---|---|
+   | 0 | 1 | `uint8` | `0x80` (Audio packet marker) |
+   | 1 | 8 | `uint64 BE` | Monotonic timestamp in microseconds |
+   | 9 | 2 | `uint16 BE` | Sample rate in Hz (e.g., `48000`) |
+   | 11 | 1 | `uint8` | Channel count (`2` = stereo) |
+   | 12 | 1 | `uint8` | Format (`1` = signed 16-bit little-endian interleaved PCM) |
+   | 13 | N | `bytes` | Interleaved `Int16LE` PCM frames (`L0 R0 L1 R1 ...`) |
 
 4. **Keyframe Request (Windows → Mac):**
    ```json
    { "type": "request_keyframe" }
    ```
-   Mac immediately forces an IDR frame on the encoder.
+
+5. **Remote Input Events (Windows → Mac on video WebSocket):**
+   Only honored by Mac when remote control is enabled (`control: true`). Coordinates `x`, `y` are normalized floats in `[0.0, 1.0]` relative to the streamed Mac display rect (ignoring letterbox bars).
+
+   - **Mouse move:**
+     `{"type":"input","kind":"mouse_move","x":0.5,"y":0.5}`
+   - **Mouse button:**
+     `{"type":"input","kind":"mouse_down","button":0,"x":0.5,"y":0.5}`
+     `{"type":"input","kind":"mouse_up","button":0,"x":0.5,"y":0.5}`
+     (`button`: `0` = left, `1` = middle, `2` = right)
+   - **Mouse wheel:**
+     `{"type":"input","kind":"wheel","dx":0.0,"dy":-120.0,"x":0.5,"y":0.5}`
+     (`dx`, `dy`: DOM pixel deltas; negative `dy` = scroll up)
+   - **Keyboard:**
+     `{"type":"input","kind":"key_down","code":"KeyA","repeat":false,"shift":false,"ctrl":false,"alt":false,"meta":false}`
+     `{"type":"input","kind":"key_up","code":"KeyA","repeat":false,"shift":false,"ctrl":false,"alt":false,"meta":false}`
+     (`code`: W3C `KeyboardEvent.code`, e.g. `"KeyA"`, `"Digit1"`, `"Enter"`, `"Backspace"`, `"Space"`, `"ArrowLeft"`, `"MetaLeft"`, `"ControlLeft"`, `"AltLeft"`, `"ShiftLeft"`, `"F1"`..`"F12"`).

@@ -32,11 +32,16 @@ internal sealed class LocalViewerServer : IDisposable
 
     public string Origin => $"http://127.0.0.1:{Port}";
 
-    /// <summary>Viewer URL; parameters are URL-encoded query values.</summary>
-    public string BuildViewerUrl(StreamStartInfo info, bool fullscreen) =>
+    /// <summary>Viewer URL; parameters are URL-encoded query values. screen = physical pixels of the viewer monitor.</summary>
+    public string BuildViewerUrl(StreamStartInfo info, bool fullscreen, bool swapCtrl, Size screen) =>
         $"{Origin}/?ws={Uri.EscapeDataString(info.VideoUri.ToString())}" +
         $"&token={Uri.EscapeDataString(info.SessionToken)}" +
         $"&name={Uri.EscapeDataString(info.MacName)}" +
+        $"&mode={Uri.EscapeDataString(info.Mode)}" +
+        $"&audio={(info.Audio ? "1" : "0")}" +
+        $"&control={(info.Control ? "1" : "0")}" +
+        $"&swapCtrl={(swapCtrl ? "1" : "0")}" +
+        $"&sw={screen.Width}&sh={screen.Height}" +
         $"&fs={(fullscreen ? "1" : "0")}";
 
     private async Task AcceptLoopAsync(CancellationToken ct)

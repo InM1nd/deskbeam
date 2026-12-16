@@ -68,6 +68,79 @@ public class VideoFrameHeaderTests
 
     [Fact]
     public void Rejects_short_message() => Assert.False(VideoFrameHeader.TryParse(new byte[12], out _));
+
+    [Fact]
+    public void Rejects_audio_packet()
+    {
+        byte[] msg = new byte[20];
+        msg[0] = 0x80;
+        Assert.False(VideoFrameHeader.IsVideo(msg));
+        Assert.False(VideoFrameHeader.TryParse(msg, out _));
+    }
+}
+
+public class AudioFrameHeaderTests
+{
+    [Fact]
+    public void Parses_big_endian_header_and_pcm_payload()
+    {
+        byte[] msg =
+        {
+            0x80,                                           // audio marker
+            0x00, 0x00, 0x01, 0x8B, 0xCF, 0xE5, 0x68, 0x00, // timestamp 1_700_000_000_000 µs
+            0xBB, 0x80,                                     // 48000 Hz
+            0x02,                                           // stereo
+            0x01,                                           // Int16LE
+            0x01, 0x00, 0xFF, 0xFF,                         // L0 = 1, R0 = -1
+        };
+
+        Assert.True(AudioFrameHeader.IsAudio(msg));
+        Assert.False(VideoFrameHeader.IsVideo(msg));
+        Assert.True(AudioFrameHeader.TryParse(msg, out var h));
+        Assert.Equal(1_700_000_000_000UL, h.TimestampUs);
+        Assert.Equal((ushort)48000, h.SampleRate);
+        Assert.Equal((byte)2, h.Channels);
+        Assert.Equal(AudioFrameHeader.FormatInt16Le, h.Format);
+        Assert.True(h.IsInt16Le);
+
+        byte[] pcm = AudioFrameHeader.Payload(msg).ToArray();
+        Assert.Equal(new byte[] { 0x01, 0x00, 0xFF, 0xFF }, pcm);
+        Assert.Equal((short)1, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(pcm.AsSpan(0, 2)));
+        Assert.Equal((short)-1, System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(pcm.AsSpan(2, 2)));
+    }
+
+    [Fact]
+    public void Header_only_has_empty_payload()
+    {
+        byte[] msg = new byte[13];
+        msg[0] = 0x80;
+        msg[9] = 0xAC; msg[10] = 0x44; // 44100 Hz
+        msg[11] = 1;
+        msg[12] = 1;
+        Assert.True(AudioFrameHeader.TryParse(msg, out var h));
+        Assert.Equal((ushort)44100, h.SampleRate);
+        Assert.Equal((byte)1, h.Channels);
+        Assert.True(AudioFrameHeader.Payload(msg).IsEmpty);
+    }
+
+    [Theory]
+    [InlineData(0x00)] // video delta
+    [InlineData(0x01)] // video keyframe
+    [InlineData(0x81)] // unknown packet kind: not audio either
+    public void Rejects_non_audio(int first)
+    {
+        byte[] msg = new byte[16];
+        msg[0] = (byte)first;
+        Assert.False(AudioFrameHeader.TryParse(msg, out _));
+    }
+
+    [Fact]
+    public void Rejects_short_message()
+    {
+        byte[] msg = new byte[12];
+        msg[0] = 0x80;
+        Assert.False(AudioFrameHeader.TryParse(msg, out _));
+    }
 }
 
 public class AppVersionTests
@@ -257,6 +330,38 @@ public class ProtocolTests
 
         var req = Protocol.ParseInbound("{\"type\":\"auth_required\",\"pairingActive\":false}")!;
         Assert.False(req.PairingActive);
+
+        // v1 sender: no audio / control fields
+        Assert.Null(s.Audio);
+        Assert.Null(s.Control);
+    }
+
+    [Fact]
+    public void Parses_v2_stream_start_with_audio_control_and_extend()
+    {
+        var s = Protocol.ParseInbound(
+            "{\"type\":\"stream_start\",\"sessionToken\":\"0123456789abcdef0123456789abcdef\",\"wsPort\":57820," +
+            "\"mode\":\"extend\",\"codec\":\"h264\",\"fps\":60,\"width\":2560,\"height\":1440," +
+            "\"audio\":true,\"control\":false}")!;
+        Assert.Equal(MessageTypes.StreamStart, s.Type);
+        Assert.Equal("extend", s.Mode);
+        Assert.Equal(2560, s.Width);
+        Assert.Equal(1440, s.Height);
+        Assert.True(s.Audio);
+        Assert.False(s.Control);
+    }
+
+    [Fact]
+    public void Parses_stream_options()
+    {
+        var o = Protocol.ParseInbound("{\"type\":\"stream_options\",\"audio\":false,\"control\":true}")!;
+        Assert.Equal(MessageTypes.StreamOptions, o.Type);
+        Assert.False(o.Audio);
+        Assert.True(o.Control);
+
+        var partial = Protocol.ParseInbound("{\"type\":\"stream_options\",\"control\":false}")!;
+        Assert.Null(partial.Audio);
+        Assert.False(partial.Control);
     }
 
     [Theory]
@@ -291,6 +396,7 @@ public class AppConfigTests
         var back = AppConfig.FromJson(json);
         Assert.Equal(c.ClientId, back.ClientId);
         Assert.False(back.StartFullscreen);
+        Assert.False(back.SwapCtrlCmd);
         Assert.True(back.AutoUpdateCheck);
         Assert.Equal("10.0.0.2:57820", back.ManualHost);
         Assert.Equal("Mac", back.FindPaired("0123456789AB")!.DeviceName);
@@ -308,5 +414,13 @@ public class AppConfigTests
         Assert.True(Guid.TryParse(c.ClientId, out _));
         Assert.NotNull(c.PairedMacs);
         Assert.True(c.StartFullscreen);
+        Assert.False(c.SwapCtrlCmd);
+    }
+
+    [Fact]
+    public void Swap_ctrl_cmd_round_trips()
+    {
+        var back = AppConfig.FromJson(new AppConfig { SwapCtrlCmd = true }.ToJson());
+        Assert.True(back.SwapCtrlCmd);
     }
 }

@@ -2,17 +2,24 @@ using System.Buffers.Binary;
 
 namespace DeskBeam.Core;
 
-/// <summary>Protocol v1 §3.3: 13-byte big-endian header in front of every binary video message.</summary>
+/// <summary>
+/// Protocol v2 §3.3: 13-byte big-endian header in front of every binary video message.
+/// Bit 7 of byte 0 is clear for video; set means an audio packet (see <see cref="AudioFrameHeader"/>).
+/// </summary>
 public readonly record struct VideoFrameHeader(byte Flags, ulong TimestampUs, uint Sequence)
 {
     public const int Size = 13;
     public const byte KeyframeFlag = 0x01;
+    public const byte AudioBit = 0x80;
+
+    /// <summary>True when the binary message is a video frame ((byte[0] &amp; 0x80) == 0).</summary>
+    public static bool IsVideo(ReadOnlySpan<byte> message) => message.Length > 0 && (message[0] & AudioBit) == 0;
 
     public bool IsKeyframe => (Flags & KeyframeFlag) != 0;
 
     public static bool TryParse(ReadOnlySpan<byte> message, out VideoFrameHeader header)
     {
-        if (message.Length < Size)
+        if (message.Length < Size || !IsVideo(message))
         {
             header = default;
             return false;

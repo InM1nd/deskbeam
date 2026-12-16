@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace DeskBeam.Core;
 
-/// <summary>DeskBeam Wire Protocol v1 — JSON text messages exchanged on the control channel.</summary>
+/// <summary>DeskBeam Wire Protocol v2 (backwards-compatible with v1) — JSON text messages exchanged on the control channel.</summary>
 public static class Protocol
 {
     public const string ServiceType = "_deskbeam._tcp.local.";
@@ -61,7 +61,7 @@ public static class Protocol
 
 /// <summary>
 /// Union of every Mac → Windows control message:
-/// challenge, auth_ok, auth_required, pair_ok, pair_error, pong, stream_start, stream_stop.
+/// challenge, auth_ok, auth_required, pair_ok, pair_error, pong, stream_start, stream_options, stream_stop.
 /// </summary>
 public sealed class InboundMessage
 {
@@ -90,6 +90,10 @@ public sealed class InboundMessage
     public double? Fps { get; set; }
     public int? Width { get; set; }
     public int? Height { get; set; }
+
+    // stream_start / stream_options (v2; absent from v1 senders)
+    public bool? Audio { get; set; }
+    public bool? Control { get; set; }
 }
 
 public static class MessageTypes
@@ -101,5 +105,6 @@ public static class MessageTypes
     public const string PairError = "pair_error";
     public const string Pong = "pong";
     public const string StreamStart = "stream_start";
+    public const string StreamOptions = "stream_options";
     public const string StreamStop = "stream_stop";
 }

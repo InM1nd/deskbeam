@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- blob: in script-src is required: audioWorklet.addModule(blobUrl) is checked against script-src (worker-src for completeness). -->
 <meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws: wss:; img-src data:">
+      content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; style-src 'unsafe-inline'; connect-src ws: wss:; img-src data:">
 <title>DeskBeam</title>
 <style>
   :root {
@@ -24,41 +25,55 @@
     user-select: none; -webkit-user-select: none;
   }
   body.idle { cursor: none; }
-  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; background: #000; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; background: #000; touch-action: none; }
 
   #hud {
     position: fixed; top: 0; left: 0; right: 0; height: 44px;
-    display: flex; align-items: center; gap: 14px; padding: 0 8px 0 16px;
+    display: flex; align-items: center; gap: 10px; padding: 0 8px 0 16px;
     background: var(--hud); border-bottom: 1px solid var(--line);
     backdrop-filter: blur(12px);
     transform: translateY(-100%); opacity: 0;
     transition: transform 160ms ease, opacity 160ms ease;
   }
   #hud.show { transform: none; opacity: 1; }
-  #name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+  #name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30vw; }
   #name::before {
     content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
     margin-right: 8px; background: var(--muted); vertical-align: 1px;
   }
   body.live #name::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
-  #info { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #info, #hint { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hint { color: var(--accent); }
+  #hint[hidden] { display: none; }
   .spacer { flex: 1; }
   button {
     height: 30px; min-width: 30px; padding: 0 12px; border-radius: 6px;
     border: 1px solid var(--line); background: rgba(255, 255, 255, 0.06); color: var(--text);
-    font: inherit; cursor: pointer;
+    font: inherit; cursor: pointer; white-space: nowrap;
   }
   button:hover { background: rgba(255, 255, 255, 0.12); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button:disabled:hover { background: rgba(255, 255, 255, 0.06); }
   #close:hover { background: var(--danger); border-color: var(--danger); color: #111; }
 
   #status {
     position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
     padding: 14px 20px; border-radius: 10px; max-width: 80vw; text-align: center;
     background: var(--hud); border: 1px solid var(--line); color: var(--text);
+    pointer-events: none;
   }
   #status[hidden] { display: none; }
   #status small { display: block; color: var(--muted); margin-top: 4px; }
+
+  #toast {
+    position: fixed; left: 50%; top: 56px; transform: translateX(-50%);
+    padding: 8px 14px; border-radius: 8px; max-width: 90vw; white-space: nowrap;
+    background: var(--hud); border: 1px solid var(--line); color: var(--text);
+    pointer-events: none; opacity: 0; transition: opacity 200ms ease;
+  }
+  #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
@@ -68,11 +83,16 @@
   <span id="name">Mac</span>
   <span id="info">waiting…</span>
   <span class="spacer"></span>
+  <span id="hint" hidden>Control ON · Ctrl+Alt+C release · Ctrl+Alt+Q close · F11 fullscreen</span>
+  <button id="fit" type="button" title="Fit: whole Mac screen · Fill: no black bars (edges cropped)">Fit</button>
+  <button id="mute" type="button" title="Mute / unmute Mac sound">Mute</button>
+  <button id="ctl" type="button" title="Remote mouse &amp; keyboard (Ctrl+Alt+C)">Control</button>
   <button id="fs" type="button" title="Toggle fullscreen (F11 / double-click)">Fullscreen</button>
-  <button id="close" type="button" title="Close viewer (Esc)" aria-label="Close">✕</button>
+  <button id="close" type="button" title="Close viewer (Esc / Ctrl+Alt+Q)" aria-label="Close">✕</button>
 </div>
 
 <div id="status" role="status" aria-live="polite">Connecting…</div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 "use strict";
@@ -82,7 +102,17 @@ const params = new URLSearchParams(location.search);
 const wsUrl = params.get("ws") || "";
 const token = params.get("token") || "";
 const macName = params.get("name") || "Mac";
+const mode = params.get("mode") === "extend" ? "extend" : "mirror";
+const swapCtrl = params.get("swapCtrl") === "1";
+// True physical pixels of the viewer monitor (from EnumDisplaySettings on the host).
+const screenW = parseInt(params.get("sw"), 10) || Math.round(window.screen.width * window.devicePixelRatio);
+const screenH = parseInt(params.get("sh"), 10) || Math.round(window.screen.height * window.devicePixelRatio);
 let fullscreen = params.get("fs") === "1";
+let macAudio = params.get("audio") === "1";     // Mac streams system audio
+let macControl = params.get("control") === "1"; // Mac accepts remote input
+let controlOn = false;                          // remote input active (Mac allows it AND not turned off here)
+let fill = false;                               // Fit by default; in Extend mode Fit is already 1:1 edge-to-edge
+let muted = false;
 
 const webview = window.chrome && window.chrome.webview;
 const postHost = (msg) => { if (webview) webview.postMessage(msg); };
@@ -92,8 +122,13 @@ const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
 const hud = document.getElementById("hud");
 const nameEl = document.getElementById("name");
 const infoEl = document.getElementById("info");
+const hintEl = document.getElementById("hint");
+const fitBtn = document.getElementById("fit");
+const muteBtn = document.getElementById("mute");
+const ctlBtn = document.getElementById("ctl");
 const fsBtn = document.getElementById("fs");
 const statusEl = document.getElementById("status");
+const toastEl = document.getElementById("toast");
 
 nameEl.textContent = macName;
 document.title = "DeskBeam — " + macName;
@@ -109,34 +144,93 @@ function setStatus(text, detail) {
   }
 }
 
+let toastTimer = 0;
+function toast(text) {
+  toastEl.textContent = text;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+}
+
 function updateFsButton() { fsBtn.textContent = fullscreen ? "Window" : "Fullscreen"; }
-updateFsButton();
+function updateFitButton() {
+  fitBtn.textContent = fill ? "Fill" : "Fit";
+  fitBtn.setAttribute("aria-pressed", String(fill));
+}
+function updateMuteButton() {
+  muteBtn.disabled = !macAudio;
+  muteBtn.textContent = !macAudio ? "No sound" : muted ? "Unmute" : "Mute";
+  muteBtn.setAttribute("aria-pressed", String(macAudio && muted));
+}
+function updateControlUi() {
+  ctlBtn.disabled = !macControl;
+  ctlBtn.textContent = controlOn ? "Control ON" : "Control";
+  ctlBtn.title = macControl ? "Remote mouse & keyboard (Ctrl+Alt+C)" : "Remote control is turned off on the Mac";
+  ctlBtn.setAttribute("aria-pressed", String(controlOn));
+  hintEl.hidden = !controlOn;
+  document.getElementById("close").title = controlOn ? "Close viewer (Ctrl+Alt+Q)" : "Close viewer (Esc / Ctrl+Alt+Q)";
+}
 
 // ---------------------------------------------------------------- canvas
-function resizeCanvas() {
-  const w = Math.max(1, Math.round(window.innerWidth * window.devicePixelRatio));
-  const h = Math.max(1, Math.round(window.innerHeight * window.devicePixelRatio));
+function setCanvasSize(w, h) {
+  w = Math.max(1, w);
+  h = Math.max(1, h);
   if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
+    canvas.width = w; // also resets context state (smoothing): draw() re-applies it on the next frame
     canvas.height = h;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, w, h);
+    requestKeyframe(); // repaint now even if the Mac screen is static
   }
 }
-window.addEventListener("resize", resizeCanvas);
-resizeCanvas();
+
+// Exact device pixels of the canvas box: innerWidth * dpr is off by one at fractional scaling (e.g. 150 %),
+// which would make the browser resample the whole canvas and rule out the 1:1 blit.
+let canvasObserver = null;
+try {
+  canvasObserver = new ResizeObserver((entries) => {
+    const entry = entries[entries.length - 1];
+    const box = entry.devicePixelContentBoxSize && entry.devicePixelContentBoxSize[0];
+    if (box) setCanvasSize(box.inlineSize, box.blockSize);
+    else {
+      const r = window.devicePixelRatio || 1;
+      setCanvasSize(Math.round(entry.contentRect.width * r), Math.round(entry.contentRect.height * r));
+    }
+  });
+  canvasObserver.observe(canvas, { box: "device-pixel-content-box" });
+} catch (_) {
+  canvasObserver = null;
+  window.addEventListener("resize", () => resizeCanvas());
+}
+
+/** Fallback sizing only; with the ResizeObserver every size change is already handled there. */
+function resizeCanvas() {
+  if (canvasObserver) return;
+  setCanvasSize(Math.round(window.innerWidth * window.devicePixelRatio), Math.round(window.innerHeight * window.devicePixelRatio));
+}
 
 let lastW = 0, lastH = 0;
+let layoutKey = "";
+let drawRect = { x: 0, y: 0, w: 0, h: 0 }; // displayed video rect in CSS px (input mapping)
+
 function draw(frame) {
   const fw = frame.displayWidth, fh = frame.displayHeight;
   const cw = canvas.width, ch = canvas.height;
-  const scale = Math.min(cw / fw, ch / fh);
+  const scale = fill ? Math.max(cw / fw, ch / fh) : Math.min(cw / fw, ch / fh);
   const dw = Math.round(fw * scale), dh = Math.round(fh * scale);
-  const dx = (cw - dw) >> 1, dy = (ch - dh) >> 1;
-  if (fw !== lastW || fh !== lastH) {
+  const dx = Math.round((cw - dw) / 2), dy = Math.round((ch - dh) / 2);
+  const key = cw + "x" + ch + "|" + fw + "x" + fh + "|" + fill;
+  if (key !== layoutKey) {
+    layoutKey = key;
     lastW = fw; lastH = fh;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, cw, ch);
+    // Exact 1:1 blit when sizes match (e.g. Extend mode); high-quality filtering only when actually scaling.
+    const exact = dw === fw && dh === fh;
+    ctx.imageSmoothingEnabled = !exact;
+    ctx.imageSmoothingQuality = "high";
+    const r = window.devicePixelRatio || 1;
+    drawRect = { x: dx / r, y: dy / r, w: dw / r, h: dh / r };
   }
   ctx.drawImage(frame, dx, dy, dw, dh);
 }
@@ -147,17 +241,25 @@ let decoder = null;
 let decoderConfig = null;
 let videoConfig = null;
 let needKey = true;
-let lastKeyRequest = 0;
+let lastKeyRequest = -1e9;
 let framesShown = 0;
 let fps = 0;
 let closing = false;
 let preferHardware = true;
 
+// Media Foundation hardware H.264 decoders keep 2–4 frames in flight; only a deeper queue means we fall behind.
+const MAX_DECODE_QUEUE = 5;
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
 function requestKeyframe() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return; // don't burn the throttle while not connected
   const now = performance.now();
   if (now - lastKeyRequest < 300) return;
   lastKeyRequest = now;
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "request_keyframe" }));
+  send({ type: "request_keyframe" });
 }
 
 function closeDecoder() {
@@ -222,12 +324,11 @@ async function onVideoConfig(cfg) {
   requestKeyframe(); // frames that arrived while configuring were dropped
 }
 
-function onFrame(buf) {
+function onFrame(buf, view) {
   if (buf.byteLength <= 13) return;
   if (!decoder || decoder.state !== "configured") { needKey = true; return; }
 
   // 13-byte big-endian header: flags(u8) | timestampUs(u64) | seq(u32), then Annex B access unit.
-  const view = new DataView(buf);
   const flags = view.getUint8(0);
   const timestamp = Number(view.getBigUint64(1, false));
   const isKey = (flags & 0x01) === 0x01;
@@ -235,9 +336,9 @@ function onFrame(buf) {
   if (needKey) {
     if (!isKey) { requestKeyframe(); return; }
     needKey = false;
-  } else if (decoder.decodeQueueSize > 2) {
+  } else if (decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
     if (!isKey) {
-      // Falling behind: drop deltas until the next keyframe so latency never builds up.
+      // Really falling behind: drop deltas until the next keyframe so latency never builds up.
       needKey = true;
       requestKeyframe();
       return;
@@ -260,6 +361,310 @@ function onFrame(buf) {
   }
 }
 
+// ---------------------------------------------------------------- audio (Int16LE PCM → AudioWorklet ring buffer)
+// Plays ~50 ms behind real time; if more than ~150 ms piles up the oldest samples are dropped, so sound never
+// drifts behind the picture. On underrun it outputs silence and re-buffers 50 ms.
+const WORKLET_SRC = `
+class DeskBeamPcm extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = Math.max(4096, Math.round(sampleRate)); // 1 s per channel
+    this.l = new Float32Array(this.cap);
+    this.r = new Float32Array(this.cap);
+    this.w = 0; this.rd = 0; this.n = 0; // write index, read index, buffered frames (w == (rd + n) % cap)
+    this.target = Math.round(sampleRate * 0.05);
+    this.max = Math.round(sampleRate * 0.15);
+    this.primed = false;
+    this.port.onmessage = (e) => this.push(e.data);
+  }
+  push(m) {
+    if (m === "flush") { this.rd = this.w; this.n = 0; this.primed = false; return; }
+    const pcm = new Int16Array(m.pcm);
+    const ch = m.ch;
+    const frames = Math.floor(pcm.length / ch);
+    for (let i = 0, j = 0; i < frames; i++, j += ch) {
+      const left = pcm[j] / 32768;
+      this.l[this.w] = left;
+      this.r[this.w] = ch > 1 ? pcm[j + 1] / 32768 : left;
+      this.w = (this.w + 1) % this.cap;
+    }
+    this.n += frames;
+    if (this.n > this.max) {
+      this.rd = (this.rd + this.n - this.target) % this.cap;
+      this.n = this.target;
+    }
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const oL = out[0], oR = out[1];
+    const len = oL.length;
+    let i = 0;
+    if (!this.primed && this.n >= this.target) this.primed = true;
+    if (this.primed) {
+      for (; i < len && this.n > 0; i++) {
+        oL[i] = this.l[this.rd];
+        if (oR) oR[i] = this.r[this.rd];
+        this.rd = (this.rd + 1) % this.cap;
+        this.n--;
+      }
+      if (i < len) this.primed = false; // underrun: re-buffer
+    }
+    for (; i < len; i++) { oL[i] = 0; if (oR) oR[i] = 0; }
+    return true;
+  }
+}
+registerProcessor("deskbeam-pcm", DeskBeamPcm);
+`;
+
+let actx = null, pcmNode = null, gainNode = null, audioRate = 0;
+
+function stopAudio() {
+  const c = actx;
+  actx = null; pcmNode = null; gainNode = null; audioRate = 0;
+  if (c) c.close().catch(() => {});
+}
+
+function startAudio(rate) {
+  stopAudio();
+  audioRate = rate; // set even on failure so we don't retry on every packet
+  let c;
+  try {
+    c = new AudioContext({ sampleRate: rate, latencyHint: "interactive" });
+  } catch (e) {
+    console.warn("AudioContext failed", e);
+    return;
+  }
+  actx = c;
+  if (!c.audioWorklet) { console.warn("AudioWorklet unavailable"); return; }
+  const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "text/javascript" }));
+  c.audioWorklet.addModule(url).then(() => {
+    if (actx !== c) return;
+    const node = new AudioWorkletNode(c, "deskbeam-pcm", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    const gain = c.createGain();
+    gain.gain.value = muted ? 0 : 1;
+    node.connect(gain).connect(c.destination);
+    pcmNode = node; gainNode = gain;
+    if (c.state !== "running") c.resume().catch(() => {});
+  }).catch((e) => console.warn("AudioWorklet module failed", e))
+    .finally(() => URL.revokeObjectURL(url));
+}
+
+function onAudio(buf, view) {
+  // 13-byte header: 0x80 | timestampUs(u64) | sampleRate(u16) | channels(u8) | format(u8), then PCM.
+  const rate = view.getUint16(9, false);
+  const ch = view.getUint8(11);
+  if (view.getUint8(12) !== 1 || ch < 1 || rate < 3000) return; // only Int16LE is defined
+  if (!macAudio) { macAudio = true; updateMuteButton(); }
+  if (muted) return;
+  if (rate !== audioRate) startAudio(rate);
+  if (!pcmNode) return; // still loading the worklet: drop
+  const pcm = buf.slice(13); // copy: Int16Array needs an even byte offset, 13 is odd
+  pcmNode.port.postMessage({ pcm, ch }, [pcm]);
+}
+
+function flushAudio() { if (pcmNode) pcmNode.port.postMessage("flush"); }
+
+function setMuted(m) {
+  muted = m;
+  if (gainNode) gainNode.gain.value = m ? 0 : 1;
+  if (m) flushAudio();
+  updateMuteButton();
+}
+
+// Fallback if autoplay is ever blocked: resume on the first interaction.
+function resumeAudio() { if (actx && actx.state === "suspended") actx.resume().catch(() => {}); }
+window.addEventListener("pointerdown", resumeAudio, true);
+window.addEventListener("keydown", resumeAudio, true);
+
+// ---------------------------------------------------------------- remote control (Windows → Mac input)
+const keysHeld = new Map();   // local KeyboardEvent.code → code sent to the Mac
+const buttonsHeld = new Set();
+let lastPos = { x: 0.5, y: 0.5 };
+let pendingMove = null;
+let wheelDx = 0, wheelDy = 0;
+let inputRaf = 0, lastFlush = 0;
+
+function sendInput(obj) { send(Object.assign({ type: "input" }, obj)); }
+
+const round5 = (v) => Math.round(v * 1e5) / 1e5;
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+/** Pointer position → normalized [0,1] coordinates inside the displayed Mac screen (bars / cropped edges clamp). */
+function norm(e) {
+  const r = drawRect;
+  if (r.w <= 0 || r.h <= 0) return null;
+  return { x: round5(clamp01((e.clientX - r.x) / r.w)), y: round5(clamp01((e.clientY - r.y) / r.h)) };
+}
+
+function scheduleFlush() { if (!inputRaf) inputRaf = requestAnimationFrame(flushInput); }
+
+// Moves and wheel deltas are coalesced to one message per animation frame, at most ~120 Hz.
+function flushInput() {
+  inputRaf = 0;
+  const now = performance.now();
+  if (now - lastFlush < 8) { scheduleFlush(); return; }
+  lastFlush = now;
+  flushNow();
+}
+
+function flushNow() {
+  if (inputRaf) { cancelAnimationFrame(inputRaf); inputRaf = 0; }
+  if (pendingMove) {
+    sendInput({ kind: "mouse_move", x: pendingMove.x, y: pendingMove.y });
+    pendingMove = null;
+  }
+  if (wheelDx || wheelDy) {
+    sendInput({ kind: "wheel", dx: Math.round(wheelDx), dy: Math.round(wheelDy), x: lastPos.x, y: lastPos.y });
+    wheelDx = 0; wheelDy = 0;
+  }
+}
+
+/** Key/button up for everything the Mac thinks is still held (control off, focus lost, socket closed). */
+function releaseAll() {
+  flushNow();
+  for (const code of keysHeld.values()) {
+    sendInput({ kind: "key_up", code, repeat: false, shift: false, ctrl: false, alt: false, meta: false });
+  }
+  keysHeld.clear();
+  for (const button of buttonsHeld) {
+    sendInput({ kind: "mouse_up", button, x: lastPos.x, y: lastPos.y });
+  }
+  buttonsHeld.clear();
+}
+
+function closeViewer() {
+  releaseAll(); // e.g. Ctrl+Alt of Ctrl+Alt+Q were already forwarded
+  postHost("close");
+}
+
+function setControl(on, fromUser) {
+  if (on && !macControl) {
+    if (fromUser) toast("Remote control is turned off on the Mac");
+    on = false;
+  }
+  if (!on) releaseAll();
+  const changed = on !== controlOn;
+  controlOn = on;
+  updateControlUi();
+  if (changed || fromUser) {
+    toast(on ? "Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close · F11 fullscreen" : "Control OFF · Esc to close");
+  }
+  if (on) hud.classList.remove("show"); // don't cover the Mac menu bar
+}
+
+/** Audio / control flags from stream_start (URL), video_config or stream_options; only changes are applied. */
+function applyMacOptions(o) {
+  if (!o) return;
+  if (typeof o.audio === "boolean" && o.audio !== macAudio) {
+    macAudio = o.audio;
+    if (!macAudio) stopAudio();
+    updateMuteButton();
+  }
+  if (typeof o.control === "boolean" && o.control !== macControl) {
+    macControl = o.control;
+    setControl(macControl, false);
+  }
+}
+
+canvas.addEventListener("pointermove", (e) => {
+  if (!controlOn) return;
+  const p = norm(e);
+  if (!p) return;
+  lastPos = p;
+  pendingMove = p;
+  scheduleFlush();
+});
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (!controlOn) return;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ }
+});
+
+// mousedown/mouseup (not pointerdown/up) fire for every button, also when buttons are chorded.
+canvas.addEventListener("mousedown", (e) => {
+  if (!controlOn || e.button > 2) return;
+  e.preventDefault();
+  const p = norm(e);
+  if (p) lastPos = p;
+  flushNow();
+  buttonsHeld.add(e.button);
+  sendInput({ kind: "mouse_down", button: e.button, x: lastPos.x, y: lastPos.y });
+});
+
+window.addEventListener("mouseup", (e) => {
+  if (!buttonsHeld.has(e.button)) return;
+  e.preventDefault();
+  const p = norm(e);
+  if (p) lastPos = p;
+  flushNow();
+  buttonsHeld.delete(e.button);
+  sendInput({ kind: "mouse_up", button: e.button, x: lastPos.x, y: lastPos.y });
+});
+
+canvas.addEventListener("wheel", (e) => {
+  if (!controlOn) return;
+  e.preventDefault();
+  const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1; // lines / pages → DOM pixels
+  const p = norm(e);
+  if (p) lastPos = p;
+  wheelDx += e.deltaX * k;
+  wheelDy += e.deltaY * k;
+  scheduleFlush();
+}, { passive: false });
+
+window.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("blur", () => releaseAll());
+document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
+
+function mapCode(code) {
+  if (!swapCtrl) return code;
+  switch (code) {
+    case "ControlLeft": return "MetaLeft";
+    case "ControlRight": return "MetaRight";
+    case "MetaLeft": return "ControlLeft";
+    case "MetaRight": return "ControlRight";
+    default: return code;
+  }
+}
+
+function sendKey(kind, e, code) {
+  sendInput({
+    kind, code, repeat: e.repeat,
+    shift: e.shiftKey,
+    ctrl: swapCtrl ? e.metaKey : e.ctrlKey,
+    alt: e.altKey,
+    meta: swapCtrl ? e.ctrlKey : e.metaKey,
+  });
+}
+
+window.addEventListener("keydown", (e) => {
+  // AltGr reports Ctrl+Alt on Windows: never treat AltGr+C / AltGr+Q (e.g. "@" on German keyboards) as hotkeys.
+  const altGr = e.getModifierState && e.getModifierState("AltGraph");
+  const ctrlAlt = e.ctrlKey && e.altKey && !altGr && !e.shiftKey && !e.metaKey;
+
+  if (e.code === "F11") { e.preventDefault(); if (!e.repeat) postHost("toggle-fullscreen"); return; }
+  if (ctrlAlt && e.code === "KeyC") { e.preventDefault(); if (!e.repeat) setControl(!controlOn, true); return; }
+  if (ctrlAlt && e.code === "KeyQ") { e.preventDefault(); closeViewer(); return; }
+
+  if (!controlOn) {
+    if (e.key === "Escape") { e.preventDefault(); closeViewer(); }
+    return;
+  }
+  if (e.isComposing || !e.code) return;
+  e.preventDefault(); // Esc, Tab, Backspace, arrows, letters, … all go to the Mac
+  const code = keysHeld.get(e.code) || mapCode(e.code);
+  keysHeld.set(e.code, code);
+  sendKey("key_down", e, code);
+}, true);
+
+window.addEventListener("keyup", (e) => {
+  const code = keysHeld.get(e.code);
+  if (code === undefined) return;
+  e.preventDefault();
+  keysHeld.delete(e.code);
+  sendKey("key_up", e, code);
+}, true);
+
 // ---------------------------------------------------------------- websocket
 function connect() {
   if (closing) return;
@@ -279,8 +684,8 @@ function connect() {
       type: "hello",
       role: "video",
       sessionToken: token,
-      width: Math.round(window.screen.width * window.devicePixelRatio),
-      height: Math.round(window.screen.height * window.devicePixelRatio),
+      width: screenW,
+      height: screenH,
     }));
     setStatus("Waiting for video…");
   };
@@ -289,15 +694,34 @@ function connect() {
     if (typeof ev.data === "string") {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
-      if (msg && msg.type === "video_config") onVideoConfig(msg);
-    } else {
-      onFrame(ev.data);
+      if (!msg) return;
+      if (msg.type === "video_config") {
+        applyMacOptions(msg);
+        onVideoConfig(msg);
+      } else if (msg.type === "stream_options") {
+        applyMacOptions(msg);
+      }
+      return;
     }
+
+    const buf = ev.data;
+    if (buf.byteLength < 13) return;
+    const view = new DataView(buf);
+    const kind = view.getUint8(0);
+    // Route audio first: bit 7 set is never video (0x80 would otherwise look like a delta frame).
+    if (kind & 0x80) {
+      if (kind === 0x80) onAudio(buf, view);
+      return;
+    }
+    onFrame(buf, view);
   };
 
   socket.onclose = () => {
     if (ws !== socket) return;
     ws = null;
+    keysHeld.clear();   // the Mac releases input of a closed socket itself
+    buttonsHeld.clear();
+    flushAudio();
     closeDecoder();
     document.body.classList.remove("live");
     if (!closing) {
@@ -309,21 +733,23 @@ function connect() {
 
 window.addEventListener("beforeunload", () => {
   closing = true;
+  releaseAll();
   if (ws) ws.close();
   closeDecoder();
+  stopAudio();
 });
 
-// ---------------------------------------------------------------- HUD, keys, host messages
+// ---------------------------------------------------------------- HUD, host messages
 setInterval(() => {
   fps = framesShown;
   framesShown = 0;
   if (videoConfig) {
     const res = (lastW || videoConfig.width) + "×" + (lastH || videoConfig.height);
-    infoEl.textContent = res + " · " + fps + " fps · " + videoConfig.codec;
+    infoEl.textContent = res + " · " + fps + " fps · " + videoConfig.codec + (mode === "extend" ? " · extend" : "");
   }
 }, 1000);
 
-let idleTimer = 0;
+let idleTimer = 0, revealTimer = 0;
 function poke(showHud) {
   document.body.classList.remove("idle");
   if (showHud) hud.classList.add("show");
@@ -333,29 +759,66 @@ function poke(showHud) {
     document.body.classList.add("idle");
   }, 2200);
 }
-window.addEventListener("mousemove", (e) => poke(e.clientY < 90 || hud.classList.contains("show")));
-hud.addEventListener("mouseleave", () => poke(false));
 
-fsBtn.addEventListener("click", () => postHost("toggle-fullscreen"));
-document.getElementById("close").addEventListener("click", () => postHost("close"));
-canvas.addEventListener("dblclick", () => postHost("toggle-fullscreen"));
-
-window.addEventListener("keydown", (e) => {
-  if (e.key === "F11") { e.preventDefault(); postHost("toggle-fullscreen"); }
-  else if (e.key === "Escape") { e.preventDefault(); postHost("close"); }
+window.addEventListener("mousemove", (e) => {
+  if (!controlOn) {
+    poke(e.clientY < 90 || hud.classList.contains("show"));
+    return;
+  }
+  // Control ON: the top of the picture is the Mac menu bar, so the HUD only appears after resting
+  // the pointer on the very top edge for a moment.
+  const atEdge = e.clientY <= 2;
+  if (atEdge && !revealTimer && !hud.classList.contains("show")) {
+    revealTimer = setTimeout(() => { revealTimer = 0; poke(true); }, 450);
+  } else if (!atEdge && revealTimer) {
+    clearTimeout(revealTimer);
+    revealTimer = 0;
+  }
+  poke(false);
 });
+hud.addEventListener("mouseleave", () => {
+  if (controlOn) hud.classList.remove("show");
+  poke(false);
+});
+
+function hudButton(el, action) {
+  el.addEventListener("click", () => {
+    el.blur(); // keep Space / Enter for the Mac, not for the focused button
+    action();
+  });
+}
+hudButton(fitBtn, () => {
+  fill = !fill;
+  updateFitButton();
+  requestKeyframe(); // repaint with the new layout even if the Mac screen is static
+});
+hudButton(muteBtn, () => setMuted(!muted));
+hudButton(ctlBtn, () => setControl(!controlOn, true));
+hudButton(fsBtn, () => postHost("toggle-fullscreen"));
+hudButton(document.getElementById("close"), closeViewer);
+canvas.addEventListener("dblclick", () => { if (!controlOn) postHost("toggle-fullscreen"); });
 
 if (webview) {
   webview.addEventListener("message", (e) => {
-    if (e.data === "fullscreen:1" || e.data === "fullscreen:0") {
-      fullscreen = e.data === "fullscreen:1";
+    const data = e.data;
+    if (data === "fullscreen:1" || data === "fullscreen:0") {
+      fullscreen = data === "fullscreen:1";
       updateFsButton();
       resizeCanvas();
+    } else if (typeof data === "string" && data.charAt(0) === "{") {
+      let msg;
+      try { msg = JSON.parse(data); } catch (_) { return; }
+      if (msg && msg.type === "stream_options") applyMacOptions(msg);
     }
   });
 }
 
-poke(true);
+resizeCanvas();
+updateFsButton();
+updateFitButton();
+updateMuteButton();
+setControl(macControl, false);
+poke(!controlOn);
 connect();
 </script>
 </body>
