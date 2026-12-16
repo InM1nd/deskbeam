@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.1.0 (tag v<version> is created)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $v = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_VERSION } else { $env:REF_NAME }
+          $v = "$v".Trim()
+          if ($v.StartsWith("v") -or $v.StartsWith("V")) { $v = $v.Substring(1) }
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Invalid version '$v' (expected MAJOR.MINOR.PATCH[-pre])" }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "Releasing $v"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Test
+        run: dotnet test tests/DeskBeam.Tests/DeskBeam.Tests.csproj -c Release
+
+      - name: Publish
+        shell: pwsh
+        run: |
+          dotnet publish src/DeskBeam/DeskBeam.csproj -c Release -o publish "-p:Version=${{ steps.ver.outputs.VERSION }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item publish/DeskBeam.exe dist/DeskBeam-win-x64.exe
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        working-directory: dist
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 DeskBeam-win-x64.exe).Hash.ToLowerInvariant()
+          # GNU coreutils format: "<hash><two spaces><file>", LF line ending
+          [System.IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", "$hash  DeskBeam-win-x64.exe`n")
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.VERSION }}
+          name: DeskBeam v${{ steps.ver.outputs.VERSION }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(steps.ver.outputs.VERSION, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/DeskBeam-win-x64.exe
+            dist/SHA256SUMS.txt

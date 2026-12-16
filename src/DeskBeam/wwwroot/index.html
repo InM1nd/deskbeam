@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws: wss:; img-src data:">
+<title>DeskBeam</title>
+<style>
+  :root {
+    --bg: #000;
+    --hud: rgba(17, 19, 24, 0.82);
+    --line: rgba(255, 255, 255, 0.08);
+    --text: #e8eaee;
+    --muted: #9aa0ac;
+    --accent: #22d3ee;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
+  body.idle { cursor: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; background: #000; }
+
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0; height: 44px;
+    display: flex; align-items: center; gap: 14px; padding: 0 8px 0 16px;
+    background: var(--hud); border-bottom: 1px solid var(--line);
+    backdrop-filter: blur(12px);
+    transform: translateY(-100%); opacity: 0;
+    transition: transform 160ms ease, opacity 160ms ease;
+  }
+  #hud.show { transform: none; opacity: 1; }
+  #name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+  #name::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    margin-right: 8px; background: var(--muted); vertical-align: 1px;
+  }
+  body.live #name::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  #info { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .spacer { flex: 1; }
+  button {
+    height: 30px; min-width: 30px; padding: 0 12px; border-radius: 6px;
+    border: 1px solid var(--line); background: rgba(255, 255, 255, 0.06); color: var(--text);
+    font: inherit; cursor: pointer;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.12); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #close:hover { background: var(--danger); border-color: var(--danger); color: #111; }
+
+  #status {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    padding: 14px 20px; border-radius: 10px; max-width: 80vw; text-align: center;
+    background: var(--hud); border: 1px solid var(--line); color: var(--text);
+  }
+  #status[hidden] { display: none; }
+  #status small { display: block; color: var(--muted); margin-top: 4px; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+
+<div id="hud" role="toolbar" aria-label="Viewer controls">
+  <span id="name">Mac</span>
+  <span id="info">waiting…</span>
+  <span class="spacer"></span>
+  <button id="fs" type="button" title="Toggle fullscreen (F11 / double-click)">Fullscreen</button>
+  <button id="close" type="button" title="Close viewer (Esc)" aria-label="Close">✕</button>
+</div>
+
+<div id="status" role="status" aria-live="polite">Connecting…</div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- parameters & host bridge
+const params = new URLSearchParams(location.search);
+const wsUrl = params.get("ws") || "";
+const token = params.get("token") || "";
+const macName = params.get("name") || "Mac";
+let fullscreen = params.get("fs") === "1";
+
+const webview = window.chrome && window.chrome.webview;
+const postHost = (msg) => { if (webview) webview.postMessage(msg); };
+
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true });
+const hud = document.getElementById("hud");
+const nameEl = document.getElementById("name");
+const infoEl = document.getElementById("info");
+const fsBtn = document.getElementById("fs");
+const statusEl = document.getElementById("status");
+
+nameEl.textContent = macName;
+document.title = "DeskBeam — " + macName;
+
+function setStatus(text, detail) {
+  if (!text) { statusEl.hidden = true; return; }
+  statusEl.hidden = false;
+  statusEl.textContent = text;
+  if (detail) {
+    const small = document.createElement("small");
+    small.textContent = detail;
+    statusEl.appendChild(small);
+  }
+}
+
+function updateFsButton() { fsBtn.textContent = fullscreen ? "Window" : "Fullscreen"; }
+updateFsButton();
+
+// ---------------------------------------------------------------- canvas
+function resizeCanvas() {
+  const w = Math.max(1, Math.round(window.innerWidth * window.devicePixelRatio));
+  const h = Math.max(1, Math.round(window.innerHeight * window.devicePixelRatio));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+let lastW = 0, lastH = 0;
+function draw(frame) {
+  const fw = frame.displayWidth, fh = frame.displayHeight;
+  const cw = canvas.width, ch = canvas.height;
+  const scale = Math.min(cw / fw, ch / fh);
+  const dw = Math.round(fw * scale), dh = Math.round(fh * scale);
+  const dx = (cw - dw) >> 1, dy = (ch - dh) >> 1;
+  if (fw !== lastW || fh !== lastH) {
+    lastW = fw; lastH = fh;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, cw, ch);
+  }
+  ctx.drawImage(frame, dx, dy, dw, dh);
+}
+
+// ---------------------------------------------------------------- decoder
+let ws = null;
+let decoder = null;
+let decoderConfig = null;
+let videoConfig = null;
+let needKey = true;
+let lastKeyRequest = 0;
+let framesShown = 0;
+let fps = 0;
+let closing = false;
+let preferHardware = true;
+
+function requestKeyframe() {
+  const now = performance.now();
+  if (now - lastKeyRequest < 300) return;
+  lastKeyRequest = now;
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "request_keyframe" }));
+}
+
+function closeDecoder() {
+  if (decoder && decoder.state !== "closed") {
+    try { decoder.close(); } catch (_) { /* already closed */ }
+  }
+  decoder = null;
+}
+
+function createDecoder() {
+  closeDecoder();
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      // Draw immediately and release the frame right away: never hold decoder buffers.
+      try { draw(frame); } finally { frame.close(); }
+      framesShown++;
+      if (!statusEl.hidden) setStatus(null);
+      document.body.classList.add("live");
+    },
+    error: (e) => {
+      console.warn("VideoDecoder error", e);
+      if (preferHardware && decoderConfig && decoderConfig.hardwareAcceleration) {
+        preferHardware = false; // hardware path failed at runtime: retry in software
+        decoderConfig = { codec: decoderConfig.codec, optimizeForLatency: true };
+      }
+      needKey = true;
+      setTimeout(() => {
+        if (decoderConfig && !closing) {
+          createDecoder();
+          requestKeyframe();
+        }
+      }, 0);
+    },
+  });
+  decoder.configure(decoderConfig);
+}
+
+async function pickDecoderConfig(codec) {
+  const hw = { codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" };
+  const plain = { codec, optimizeForLatency: true };
+  try {
+    if (preferHardware && (await VideoDecoder.isConfigSupported(hw)).supported) return hw;
+    if ((await VideoDecoder.isConfigSupported(plain)).supported) return plain;
+  } catch (e) {
+    console.warn("isConfigSupported failed", e);
+    return plain;
+  }
+  return null;
+}
+
+async function onVideoConfig(cfg) {
+  videoConfig = cfg;
+  needKey = true;
+  closeDecoder();
+  const conf = await pickDecoderConfig(cfg.codec);
+  if (!conf) {
+    setStatus("This PC cannot decode " + cfg.codec, "Update Windows / your graphics driver and try again.");
+    return;
+  }
+  decoderConfig = conf;
+  createDecoder();
+  requestKeyframe(); // frames that arrived while configuring were dropped
+}
+
+function onFrame(buf) {
+  if (buf.byteLength <= 13) return;
+  if (!decoder || decoder.state !== "configured") { needKey = true; return; }
+
+  // 13-byte big-endian header: flags(u8) | timestampUs(u64) | seq(u32), then Annex B access unit.
+  const view = new DataView(buf);
+  const flags = view.getUint8(0);
+  const timestamp = Number(view.getBigUint64(1, false));
+  const isKey = (flags & 0x01) === 0x01;
+
+  if (needKey) {
+    if (!isKey) { requestKeyframe(); return; }
+    needKey = false;
+  } else if (decoder.decodeQueueSize > 2) {
+    if (!isKey) {
+      // Falling behind: drop deltas until the next keyframe so latency never builds up.
+      needKey = true;
+      requestKeyframe();
+      return;
+    }
+    // Keyframe while backlogged: discard everything still queued and start fresh from it.
+    decoder.reset();
+    decoder.configure(decoderConfig);
+  }
+
+  try {
+    decoder.decode(new EncodedVideoChunk({
+      type: isKey ? "key" : "delta",
+      timestamp,
+      data: new Uint8Array(buf, 13),
+    }));
+  } catch (e) {
+    console.warn("decode failed", e);
+    needKey = true;
+    requestKeyframe();
+  }
+}
+
+// ---------------------------------------------------------------- websocket
+function connect() {
+  if (closing) return;
+  if (!wsUrl || !token) { setStatus("Missing stream parameters"); return; }
+  if (typeof VideoDecoder === "undefined") {
+    setStatus("WebCodecs is not available", "Update Microsoft Edge WebView2 Runtime.");
+    return;
+  }
+
+  setStatus("Connecting to " + macName + "…");
+  const socket = new WebSocket(wsUrl);
+  socket.binaryType = "arraybuffer";
+  ws = socket;
+
+  socket.onopen = () => {
+    socket.send(JSON.stringify({
+      type: "hello",
+      role: "video",
+      sessionToken: token,
+      width: Math.round(window.screen.width * window.devicePixelRatio),
+      height: Math.round(window.screen.height * window.devicePixelRatio),
+    }));
+    setStatus("Waiting for video…");
+  };
+
+  socket.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (msg && msg.type === "video_config") onVideoConfig(msg);
+    } else {
+      onFrame(ev.data);
+    }
+  };
+
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null;
+    closeDecoder();
+    document.body.classList.remove("live");
+    if (!closing) {
+      setStatus("Connection lost — reconnecting…");
+      setTimeout(connect, 1000);
+    }
+  };
+}
+
+window.addEventListener("beforeunload", () => {
+  closing = true;
+  if (ws) ws.close();
+  closeDecoder();
+});
+
+// ---------------------------------------------------------------- HUD, keys, host messages
+setInterval(() => {
+  fps = framesShown;
+  framesShown = 0;
+  if (videoConfig) {
+    const res = (lastW || videoConfig.width) + "×" + (lastH || videoConfig.height);
+    infoEl.textContent = res + " · " + fps + " fps · " + videoConfig.codec;
+  }
+}, 1000);
+
+let idleTimer = 0;
+function poke(showHud) {
+  document.body.classList.remove("idle");
+  if (showHud) hud.classList.add("show");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (!hud.matches(":hover")) hud.classList.remove("show");
+    document.body.classList.add("idle");
+  }, 2200);
+}
+window.addEventListener("mousemove", (e) => poke(e.clientY < 90 || hud.classList.contains("show")));
+hud.addEventListener("mouseleave", () => poke(false));
+
+fsBtn.addEventListener("click", () => postHost("toggle-fullscreen"));
+document.getElementById("close").addEventListener("click", () => postHost("close"));
+canvas.addEventListener("dblclick", () => postHost("toggle-fullscreen"));
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "F11") { e.preventDefault(); postHost("toggle-fullscreen"); }
+  else if (e.key === "Escape") { e.preventDefault(); postHost("close"); }
+});
+
+if (webview) {
+  webview.addEventListener("message", (e) => {
+    if (e.data === "fullscreen:1" || e.data === "fullscreen:0") {
+      fullscreen = e.data === "fullscreen:1";
+      updateFsButton();
+      resizeCanvas();
+    }
+  });
+}
+
+poke(true);
+connect();
+</script>
+</body>
+</html>

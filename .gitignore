@@ -1,0 +1,30 @@
+# .NET build output
+bin/
+obj/
+publish/
+dist/
+artifacts/
+TestResults/
+*.user
+*.suo
+*.userprefs
+*.rsuser
+.vs/
+.vscode/
+.idea/
+*.swp
+
+# NuGet
+*.nupkg
+packages/
+project.lock.json
+
+# Windows / macOS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# Logs
+*.log
