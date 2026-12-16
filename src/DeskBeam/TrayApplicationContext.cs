@@ -73,8 +73,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             if (!_ui.IsDisposed) _ui.BeginInvoke(action);
         }
-        catch (InvalidOperationException) { } // shutting down
-        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { } // shutting down (also covers ObjectDisposedException)
     }
 
     // ------------------------------------------------------------------ display
