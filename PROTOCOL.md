@@ -10,9 +10,9 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
   - `name=<Mac display name>`
   - `id=<12-char lowercase hex Mac device ID>`
 - **Default port:** `57820` (falls back to OS-assigned port if busy).
-- **Single WebSocket server:** `ws://<mac-host>:<port>/` with `TCP_NODELAY` enabled.
+- **Single WebSocket server:** `ws://<mac-host>:<port>/` with `TCP_NODELAY` enabled (`serviceClass = .interactiveVideo` on macOS).
   - All connections are initiated **from Windows → Mac** (no Windows Firewall inbound rules).
-  - First JSON text frame determines the connection role: `"control"` or `"video"`.
+  - First JSON text frame determines the connection role: `"control"`, `"video"`, or `"audio"`.
 
 ## 2. Control Channel (`role: "control"`)
 
@@ -171,3 +171,17 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      `{"type":"input","kind":"key_down","code":"KeyA","repeat":false,"shift":false,"ctrl":false,"alt":false,"meta":false}`
      `{"type":"input","kind":"key_up","code":"KeyA","repeat":false,"shift":false,"ctrl":false,"alt":false,"meta":false}`
      (`code`: W3C `KeyboardEvent.code`, e.g. `"KeyA"`, `"Digit1"`, `"Enter"`, `"Backspace"`, `"Space"`, `"ArrowLeft"`, `"MetaLeft"`, `"ControlLeft"`, `"AltLeft"`, `"ShiftLeft"`, `"F1"`..`"F12"`).
+
+## 4. Dedicated Audio Channel (`role: "audio"`, optional v2.2+)
+
+To eliminate TCP head-of-line blocking behind large video keyframes, v1.2+ receivers open a separate WebSocket connection to `ws://<mac-host>:<wsPort>/` alongside the video socket and send:
+```json
+{
+  "type": "hello",
+  "role": "audio",
+  "sessionToken": "<sessionToken>"
+}
+```
+- Mac validates `sessionToken` and binds this socket as the active audio stream.
+- When an `"audio"` socket is connected, Mac sends all binary `0x80` audio frames exclusively on the `"audio"` socket.
+- Backwards compatibility: if no `"audio"` socket is connected, Mac continues sending `0x80` audio frames on the `"video"` socket as in v2.0/v2.1.

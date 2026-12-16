@@ -7,6 +7,10 @@
 //! Latency / smoothness: a frame-latency waitable swap chain with a maximum latency of 1 (DWM never queues
 //! frames behind), tearing-allowed presents where supported, and no per-frame COM allocations: video
 //! processor input views are cached per decoder surface, the output view per back buffer.
+//!
+//! Bursts (frames queued after a Wi-Fi hiccup) are caught up in one go: every frame is decoded in order, so the
+//! reference chain stays intact without asking for a keyframe, but only the newest picture is presented: one
+//! swap-chain wait instead of one per queued frame, so no lag tail lingers after the stall.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -17,7 +21,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use deskbeam_core::frames::HEADER_LEN;
+use deskbeam_core::frames::{QueueDelay, HEADER_LEN};
 use deskbeam_core::layout;
 use deskbeam_core::protocol::{self, Codec};
 use tokio::sync::mpsc::UnboundedSender;
@@ -39,8 +43,8 @@ use crate::storage::log;
 
 pub enum DecoderMsg {
     Config { codec: Codec, width: u32, height: u32, fps: f64 },
-    /// Whole binary message (13-byte header + Annex B access unit).
-    Frame { key: bool, ts_us: u64, data: Vec<u8> },
+    /// Whole binary message (13-byte header + Annex B access unit). `arrival_us`: local monotonic receive time.
+    Frame { key: bool, ts_us: u64, arrival_us: u64, data: Vec<u8> },
     /// The viewer window was resized.
     Resize,
     SetFill(bool),
@@ -58,10 +62,21 @@ pub struct Stats {
     pub decode_us: AtomicU32,
     /// Received video bitrate, kbit/s.
     pub kbps: AtomicU32,
+    /// Worst one-way network queueing delay in the last second, microseconds: how much later than the fastest
+    /// frame of the last 10 s a frame arrived (`(arrival − Mac timestamp) − sliding 10 s minimum`).
+    pub queue_us: AtomicU32,
 }
 
-/// More queued frames than this means decoding fell behind: skip to the next keyframe.
-const MAX_BACKLOG: usize = 8;
+/// More queued frames than this means decoding fell behind: if a keyframe is already queued, resume there.
+/// Without one every frame is decoded and only the newest shown: no keyframe request for a network burst.
+const MAX_BACKLOG: usize = 3;
+/// Safety valve for a decoder that can't keep up at all (software / WARP fallback): half a second queued with no
+/// keyframe in sight → drop it and ask for a keyframe, instead of falling ever further behind.
+const MAX_BACKLOG_NO_KEY: usize = 30;
+/// Sliding window of the queueing-delay baseline.
+const QUEUE_WINDOW_US: u64 = 10_000_000;
+/// Queueing delays at least this large are written to deskbeam.log (at most once per second).
+const QUEUE_LOG_US: u32 = 50_000;
 
 pub fn spawn(hwnd: HWND, fill: bool, keyframe_tx: UnboundedSender<String>, stats: Arc<Stats>) -> (Sender<DecoderMsg>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
@@ -99,6 +114,8 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
     let mut frames = 0u32;
     let mut second = Instant::now();
     let (mut bytes, mut decoded, mut decode_time) = (0u64, 0u32, Duration::ZERO);
+    let mut queue = QueueDelay::new(QUEUE_WINDOW_US);
+    let mut queue_max = 0u64;
 
     let mut request_keyframe = |force: bool| {
         if force || last_key_request.elapsed() > Duration::from_millis(500) {
@@ -113,6 +130,7 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 stats.fps.store(0, Ordering::Relaxed);
                 stats.kbps.store(0, Ordering::Relaxed);
+                stats.queue_us.store(0, Ordering::Relaxed);
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -122,26 +140,50 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
             batch.push(m);
         }
 
-        // Fell behind (slow GPU, burst after a network stall): resume at the newest keyframe.
+        // Fell behind (slow GPU, burst after a network stall) with a keyframe already queued: nothing before it
+        // can matter, start there. Their arrival times still feed the queueing-delay stats.
         let queued = batch.iter().filter(|m| matches!(m, DecoderMsg::Frame { .. })).count();
         if queued > MAX_BACKLOG {
-            let last_key = batch.iter().rposition(|m| matches!(m, DecoderMsg::Frame { key: true, .. }));
-            let mut i = 0;
-            batch.retain(|m| {
-                let keep = !matches!(m, DecoderMsg::Frame { .. }) || last_key.is_some_and(|k| i >= k);
-                i += 1;
-                keep
-            });
-            if let Some(d) = decoder.as_mut() {
-                d.flush();
-            }
-            if last_key.is_none() {
+            if let Some(k) = batch.iter().rposition(|m| matches!(m, DecoderMsg::Frame { key: true, .. })) {
+                let mut i = 0;
+                batch.retain(|m| {
+                    let keep = match m {
+                        DecoderMsg::Frame { ts_us, arrival_us, data, .. } if i < k => {
+                            queue_max = queue_max.max(queue.push(*arrival_us, *ts_us));
+                            bytes += data.len() as u64;
+                            false
+                        }
+                        _ => true,
+                    };
+                    i += 1;
+                    keep
+                });
+                if let Some(d) = decoder.as_mut() {
+                    d.flush();
+                }
+            } else if queued > MAX_BACKLOG_NO_KEY {
+                batch.retain(|m| !matches!(m, DecoderMsg::Frame { .. }));
+                if let Some(d) = decoder.as_mut() {
+                    d.flush();
+                }
                 need_key = true;
                 request_keyframe(true);
             }
         }
 
+        // Newest decoded picture of this batch, presented once the batch is decoded (or before anything that could
+        // invalidate it). Replacing it releases the older sample and its decoder surface right away.
+        let mut latest: Option<IMFSample> = None;
         for msg in batch {
+            if !matches!(msg, DecoderMsg::Frame { .. } | DecoderMsg::Stop) {
+                if let Some(sample) = latest.take() {
+                    if !show(sample, hwnd, &mut renderer, &mut decoder, &mut frames) {
+                        // Pipeline recreated: still handle this message; later frames wait for a keyframe.
+                        need_key = true;
+                        request_keyframe(true);
+                    }
+                }
+            }
             match msg {
                 DecoderMsg::Stop => break 'outer,
                 DecoderMsg::Resize => {
@@ -160,14 +202,16 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
                         decoder = None;
                     }
                     config = StreamConfig { codec, width, height, fps };
+                    queue.reset(); // a new stream may restart the Mac's clock
                     if let Some(r) = renderer.as_mut() {
                         r.content = (width, height);
                         r.reset_inputs();
                     }
                     need_key = true;
                 }
-                DecoderMsg::Frame { key, ts_us, data } => {
+                DecoderMsg::Frame { key, ts_us, arrival_us, data } => {
                     bytes += data.len() as u64;
+                    queue_max = queue_max.max(queue.push(arrival_us, ts_us));
                     if need_key && !key {
                         request_keyframe(false);
                         continue;
@@ -195,33 +239,26 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
                     decoded += 1;
                     match result {
                         Ok(outputs) => {
-                            for sample in outputs {
-                                if let Err(e) = r.render_sample(&sample, d) {
-                                    if is_device_lost(&e) {
-                                        log(&format!("video: device lost ({e}), recreating"));
-                                        decoder = None;
-                                        renderer = Renderer::new(hwnd, r.fill).ok().map(|mut n| {
-                                            n.content = r.content;
-                                            n
-                                        });
-                                        need_key = true;
-                                        request_keyframe(true);
-                                        continue 'outer;
-                                    }
-                                    log(&format!("video: render failed: {e}"));
-                                } else {
-                                    frames += 1;
-                                }
+                            if let Some(sample) = outputs.into_iter().last() {
+                                latest = Some(sample);
                             }
                         }
                         Err(e) => {
                             log(&format!("video: decode failed: {e}"));
+                            latest = None; // belongs to the decoder being dropped
                             decoder = None;
                             need_key = true;
                             request_keyframe(true);
                         }
                     }
                 }
+            }
+        }
+        if let Some(sample) = latest.take() {
+            if !show(sample, hwnd, &mut renderer, &mut decoder, &mut frames) {
+                need_key = true;
+                request_keyframe(true);
+                continue;
             }
         }
 
@@ -231,6 +268,12 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
             stats.kbps.store((bytes as f64 * 8.0 / 1000.0 / secs).round() as u32, Ordering::Relaxed);
             let avg_us = if decoded > 0 { decode_time.as_micros() as u32 / decoded } else { 0 };
             stats.decode_us.store(avg_us, Ordering::Relaxed);
+            let queue_us = queue_max.min(u32::MAX as u64) as u32;
+            stats.queue_us.store(queue_us, Ordering::Relaxed);
+            if queue_us >= QUEUE_LOG_US {
+                log(&format!("video: network queueing spike +{} ms ({decoded} decoded, {frames} shown)", queue_us / 1000));
+            }
+            queue_max = 0;
             if let Some(r) = renderer.as_ref() {
                 stats.width.store(r.video_size.0, Ordering::Relaxed);
                 stats.height.store(r.video_size.1, Ordering::Relaxed);
@@ -240,6 +283,28 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
             second = Instant::now();
         }
     }
+}
+
+/// Presents one decoded picture. False when the GPU device was lost: the pipeline was recreated and the caller
+/// must wait for a keyframe.
+unsafe fn show(sample: IMFSample, hwnd: HWND, renderer: &mut Option<Renderer>, decoder: &mut Option<Decoder>, frames: &mut u32) -> bool {
+    let (Some(r), Some(d)) = (renderer.as_mut(), decoder.as_ref()) else { return true };
+    match r.render_sample(&sample, d) {
+        Ok(()) => *frames += 1,
+        Err(e) if is_device_lost(&e) => {
+            log(&format!("video: device lost ({e}), recreating"));
+            let (fill, content) = (r.fill, r.content);
+            drop(sample);
+            *decoder = None;
+            *renderer = Renderer::new(hwnd, fill).ok().map(|mut n| {
+                n.content = content;
+                n
+            });
+            return false;
+        }
+        Err(e) => log(&format!("video: render failed: {e}")),
+    }
+    true
 }
 
 fn is_device_lost(e: &windows::core::Error) -> bool {

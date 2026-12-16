@@ -92,9 +92,58 @@ pub fn pcm_i16le(payload: &[u8]) -> impl Iterator<Item = i16> + '_ {
     payload.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]))
 }
 
+/// One-way queueing delay of video frames: `(local arrival − Mac timestamp)` above its minimum over the last
+/// `window_us`. The two clocks are unrelated, so only the excess over the recent best case is meaningful
+/// (it is how long a frame sat in Wi-Fi / TCP queues longer than the fastest recent frame).
+pub struct QueueDelay {
+    window_us: u64,
+    /// Monotonic deque of (arrival, offset): offsets strictly increase front to back, front = window minimum.
+    mins: std::collections::VecDeque<(u64, i64)>,
+}
+
+impl QueueDelay {
+    pub fn new(window_us: u64) -> QueueDelay {
+        QueueDelay { window_us, mins: std::collections::VecDeque::new() }
+    }
+
+    /// Records a frame and returns its queueing delay in microseconds (0 for the fastest frame in the window).
+    pub fn push(&mut self, arrival_us: u64, ts_us: u64) -> u64 {
+        let offset = arrival_us as i64 - ts_us as i64;
+        while self.mins.back().is_some_and(|&(_, o)| o >= offset) {
+            self.mins.pop_back();
+        }
+        self.mins.push_back((arrival_us, offset));
+        while self.mins.front().is_some_and(|&(t, _)| t + self.window_us < arrival_us) {
+            self.mins.pop_front();
+        }
+        (offset - self.mins.front().map_or(offset, |&(_, o)| o)) as u64
+    }
+
+    /// The sender's clock may have restarted (new stream / video_config).
+    pub fn reset(&mut self) {
+        self.mins.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_delay_tracks_sliding_minimum() {
+        let mut q = QueueDelay::new(10_000_000);
+        // Mac clock 5 s "ahead": raw offsets are negative, only the excess counts.
+        assert_eq!(q.push(1_000_000, 6_000_000), 0);
+        assert_eq!(q.push(1_016_000, 6_016_000), 0);
+        assert_eq!(q.push(1_084_000, 6_032_000), 52_000); // stuck in a Wi-Fi queue for 52 ms
+        assert_eq!(q.push(1_085_000, 6_048_000), 37_000); // burst drains
+        assert_eq!(q.push(1_086_000, 6_064_000), 22_000);
+        // 10 s later the old minimum has aged out: a constantly slower path becomes the new baseline.
+        assert_eq!(q.push(12_000_000, 16_990_000), 0);
+        assert_eq!(q.push(12_016_000, 17_006_000), 0);
+        q.reset();
+        assert_eq!(q.push(20_000_000, 1), 0);
+    }
 
     #[test]
     fn video_round_trip() {

@@ -61,6 +61,11 @@ pub fn hello_video(session_token: &str, width: u32, height: u32) -> String {
     json!({ "type": "hello", "role": "video", "sessionToken": session_token, "width": width, "height": height }).to_string()
 }
 
+/// Protocol §4: dedicated audio socket, opened alongside the video socket with the same session token.
+pub fn hello_audio(session_token: &str) -> String {
+    json!({ "type": "hello", "role": "audio", "sessionToken": session_token }).to_string()
+}
+
 pub fn auth(hmac: &str, client_id: &str, client_name: &str) -> String {
     json!({ "type": "auth", "hmac": hmac, "clientId": client_id, "clientName": client_name }).to_string()
 }
@@ -208,6 +213,7 @@ mod tests {
     #[test]
     fn outbound_messages() {
         assert_eq!(v(&hello_video("tok", 1920, 1080)), serde_json::json!({"type":"hello","role":"video","sessionToken":"tok","width":1920,"height":1080}));
+        assert_eq!(v(&hello_audio("tok")), serde_json::json!({"type":"hello","role":"audio","sessionToken":"tok"}));
         assert_eq!(v(&auth("h", "c", "n")), serde_json::json!({"type":"auth","hmac":"h","clientId":"c","clientName":"n"}));
         assert_eq!(v(&pair("123456", "c", "n")), serde_json::json!({"type":"pair","code":"123456","clientId":"c","clientName":"n"}));
         assert_eq!(v(&ping(1700000000000)), serde_json::json!({"type":"ping","ts":1700000000000u64}));

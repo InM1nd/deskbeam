@@ -1,15 +1,16 @@
 //! Discovery (mDNS + manual host + last known endpoints), the control channel (Protocol §2) and the
-//! video/audio/input channel (Protocol §3). Runs on the tokio runtime; reports to the UI via `ui::post`.
+//! video/audio/input channel (Protocol §3) plus its dedicated audio socket (Protocol §4). Runs on the tokio
+//! runtime; reports to the UI via `ui::post`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deskbeam_core::audio_ring::JitterBuffer;
 use deskbeam_core::auth;
-use deskbeam_core::endpoint::{format_host, ws_url, Endpoint, Source};
-use deskbeam_core::frames::{self, Frame, FORMAT_I16LE};
+use deskbeam_core::endpoint::{self, format_host, ws_url, Endpoint, Source};
+use deskbeam_core::frames::{self, AudioFrame, Frame, FORMAT_I16LE};
 use deskbeam_core::protocol::{self, Codec, Inbound, SERVICE_TYPE};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -22,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 
 use crate::display;
-use crate::storage::Store;
+use crate::storage::{log, Store};
 use crate::ui::{self, Status, StreamInfo, UiEvent};
 use crate::video::DecoderMsg;
 
@@ -34,6 +35,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(20);
 const UNPAIRED_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// TCP connect probe per advertised address when a Mac has several (Wi-Fi + wired link).
+const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+/// Audio socket reconnect delays: an older Mac that rejects role "audio" is not hammered every second.
+const AUDIO_BACKOFF: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
 
 type Ws = WebSocketStream<TcpStream>;
 type WsTx = SplitSink<Ws, Message>;
@@ -68,6 +73,41 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86_400)
 }
 
+/// Microseconds on a process-wide monotonic clock (video frame arrival stamps).
+fn mono_us() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// A Mac advertising several addresses (e.g. Wi-Fi 10.0.0.x and a USB-C / Thunderbolt Bridge / Ethernet link):
+/// probe TCP connect time to all of them in parallel and dial the fastest, so a plugged-in cable wins.
+async fn fastest_host(target: &Endpoint) -> String {
+    if target.alt_hosts.is_empty() {
+        return target.host.clone();
+    }
+    let hosts = std::iter::once(&target.host).chain(&target.alt_hosts);
+    let probes = futures_util::future::join_all(hosts.map(|h| async move {
+        let started = Instant::now();
+        let ok = matches!(timeout(PROBE_TIMEOUT, TcpStream::connect((h.as_str(), target.port))).await, Ok(Ok(_)));
+        (h.clone(), ok.then(|| started.elapsed()))
+    }))
+    .await;
+    let summary: Vec<String> = probes
+        .iter()
+        .map(|(h, rtt)| match rtt {
+            Some(d) => format!("{h} {:.1} ms", d.as_secs_f64() * 1000.0),
+            None => format!("{h} unreachable"),
+        })
+        .collect();
+    match endpoint::fastest(&probes) {
+        Some((host, rtt)) => {
+            log(&format!("network: {} → {host} (lowest RTT {:.1} ms; {})", target.label(), rtt.as_secs_f64() * 1000.0, summary.join(", ")));
+            host
+        }
+        None => target.host.clone(),
+    }
+}
+
 // ------------------------------------------------------------------ discovery
 
 pub struct Discovery {
@@ -100,13 +140,16 @@ impl Discovery {
                 if info.get_property_val_str("v") != Some("1") || info.get_port() == 0 {
                     return;
                 }
-                let Some(ip) = pick_address(info.get_addresses().iter().copied()) else { return };
+                let mut v4: Vec<IpAddr> = info.get_addresses().iter().copied().filter(IpAddr::is_ipv4).collect();
+                v4.sort(); // stable primary address, so the endpoint key does not flap between resolves
+                let Some(ip) = v4.first().copied().or_else(|| pick_address(info.get_addresses().iter().copied())) else { return };
                 let fullname = info.get_fullname().to_string();
                 let instance = fullname.split("._deskbeam").next().unwrap_or(&fullname).to_string();
                 let name = info.get_property_val_str("name").filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or(instance);
                 let mut e = Endpoint::new(&ip.to_string(), info.get_port(), Source::Mdns);
                 e.device_id = info.get_property_val_str("id").filter(|i| !i.is_empty()).map(|i| i.to_ascii_lowercase());
                 e.name = Some(name);
+                e.alt_hosts = v4.iter().skip(1).map(IpAddr::to_string).collect();
                 self.found.lock().unwrap().insert(fullname, e);
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
@@ -179,6 +222,8 @@ struct PendingPair {
 
 struct Session {
     target: Endpoint,
+    /// Address actually dialed (the fastest of the target's addresses); video and audio sockets use it too.
+    host: String,
     device_id: Option<String>,
     device_name: String,
     challenged: bool,
@@ -355,7 +400,8 @@ impl Control {
     /// One control connection until it closes. None = app exiting, Some(true) = was authenticated.
     async fn session(&mut self, target: Endpoint) -> Option<bool> {
         self.set_status(Status::Connecting, format!("Connecting to {}…", target.label()));
-        let ws = match connect(&target.host, target.port).await {
+        let host = fastest_host(&target).await;
+        let ws = match connect(&host, target.port).await {
             Ok(ws) => ws,
             Err(e) => {
                 if self.pair_targets(&target) {
@@ -372,6 +418,7 @@ impl Control {
             device_id: target.device_id.clone(),
             device_name: target.name.clone().unwrap_or_else(|| target.host.clone()),
             target,
+            host,
             challenged: false,
             authed: false,
             awaiting_pairing: false,
@@ -522,7 +569,7 @@ impl Control {
                 }
                 let ws_port = m.ws_port.and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).unwrap_or(s.target.port);
                 let info = StreamInfo {
-                    host: s.target.host.clone(),
+                    host: s.host.clone(),
                     ws_port,
                     session_token: token,
                     mac_name: s.device_name.clone(),
@@ -663,6 +710,15 @@ impl Control {
 
 // ------------------------------------------------------------------ video + audio + input channel
 
+/// Aborts the task when dropped: the audio socket lives exactly as long as its video connection.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct VideoSink {
     pub decoder: mpsc::Sender<DecoderMsg>,
     pub audio: Arc<Mutex<JitterBuffer>>,
@@ -674,6 +730,9 @@ pub async fn run_video(info: StreamInfo, width: u32, height: u32, sink: VideoSin
         if let Ok(ws) = connect(&info.host, info.ws_port).await {
             let (mut tx, mut rx) = ws.split();
             if send(&mut tx, protocol::hello_video(&info.session_token, width, height)).await.is_ok() {
+                // Dedicated audio socket (Protocol §4): audio never waits behind a large keyframe on this one.
+                // Dropped (aborted) when this connection ends, the viewer closes or the stream stops.
+                let _audio = AbortOnDrop(tokio::spawn(run_audio(info.host.clone(), info.ws_port, info.session_token.clone(), sink.audio.clone())));
                 loop {
                     tokio::select! {
                         msg = rx.next() => match msg {
@@ -706,19 +765,51 @@ pub async fn run_video(info: StreamInfo, width: u32, height: u32, sink: VideoSin
     }
 }
 
+/// Protocol §4 audio socket: reconnects on its own while the video connection that spawned it is alive.
+async fn run_audio(host: String, port: u16, session_token: String, audio: Arc<Mutex<JitterBuffer>>) {
+    let mut attempt = 0;
+    loop {
+        if let Ok(ws) = connect(&host, port).await {
+            let (mut tx, mut rx) = ws.split();
+            if send(&mut tx, protocol::hello_audio(&session_token)).await.is_ok() {
+                // Reading keeps tungstenite answering pings.
+                while let Some(Ok(msg)) = rx.next().await {
+                    match msg {
+                        Message::Binary(data) => {
+                            if let Some(Frame::Audio(a)) = frames::parse(&data) {
+                                push_audio(&a, &audio);
+                                attempt = 0; // the Mac speaks role "audio": reconnect quickly after a drop
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        sleep(AUDIO_BACKOFF[attempt.min(AUDIO_BACKOFF.len() - 1)]).await;
+        attempt += 1;
+    }
+}
+
+fn push_audio(a: &AudioFrame, buffer: &Mutex<JitterBuffer>) {
+    if a.format == FORMAT_I16LE && a.channels == 2 && a.sample_rate == 48000 {
+        buffer.lock().unwrap().push(frames::pcm_i16le(a.payload));
+    }
+}
+
 fn on_binary(data: Vec<u8>, sink: &VideoSink) {
+    let arrival_us = mono_us();
     let video = match frames::parse(&data) {
         Some(Frame::Video(v)) => Some((v.is_keyframe(), v.timestamp_us)),
         Some(Frame::Audio(a)) => {
-            if a.format == FORMAT_I16LE && a.channels == 2 && a.sample_rate == 48000 {
-                sink.audio.lock().unwrap().push(frames::pcm_i16le(a.payload));
-            }
+            push_audio(&a, &sink.audio); // older Macs (no audio socket) still send audio here
             None
         }
         None => None,
     };
     if let Some((key, ts_us)) = video {
-        let _ = sink.decoder.send(DecoderMsg::Frame { key, ts_us, data });
+        let _ = sink.decoder.send(DecoderMsg::Frame { key, ts_us, arrival_us, data });
     }
 }
 

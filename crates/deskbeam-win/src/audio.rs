@@ -1,5 +1,6 @@
 //! Low-latency system audio: event-driven shared-mode WASAPI on the default render endpoint,
-//! fed from the jitter buffer (48 kHz stereo Int16 PCM, ~30 ms cushion, never more than 100 ms behind).
+//! fed from the jitter buffer (48 kHz stereo Int16 PCM, ~55 ms cushion, never more than 180 ms behind).
+//! The render thread runs under MMCSS "Pro Audio" so it is scheduled ahead of ordinary threads.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,14 +8,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use deskbeam_core::audio_ring::JitterBuffer;
-use windows::core::Result;
+use windows::core::{w, Result};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
 
 use crate::storage::log;
 
@@ -35,6 +36,10 @@ impl AudioPlayer {
             .name("deskbeam-audio".into())
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let mut task_index = 0u32;
+                let mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index)
+                    .inspect_err(|e| log(&format!("audio: MMCSS Pro Audio unavailable: {e}")))
+                    .ok();
                 while !s.load(Ordering::Relaxed) {
                     // Device missing / unplugged / invalidated: retry on whatever is the default endpoint then.
                     if let Err(e) = play(&b, &m, &s) {
@@ -42,6 +47,10 @@ impl AudioPlayer {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 }
+                if let Some(h) = mmcss {
+                    let _ = AvRevertMmThreadCharacteristics(h);
+                }
+                log(&format!("audio: {} underruns this stream", b.lock().unwrap().underruns()));
                 CoUninitialize();
             })
             .ok();
@@ -82,7 +91,8 @@ unsafe fn play(buffer: &Mutex<JitterBuffer>, muted: &AtomicBool, stop: &AtomicBo
     };
     // AUTOCONVERTPCM: the engine resamples / converts to the device mix format for us.
     let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 100_000, 0, &format, None)?;
+    // 20 ms engine buffer: scheduling headroom; latency is set by the jitter buffer, not this.
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &format, None)?;
     let event = CreateEventW(None, false, false, None)?;
     let result = (|| -> Result<()> {
         client.SetEventHandle(event)?;

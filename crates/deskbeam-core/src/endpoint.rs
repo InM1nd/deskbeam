@@ -1,5 +1,7 @@
 //! A Mac DeskBeam sender we may connect to, and `host[:port]` user input parsing.
 
+use std::time::Duration;
+
 use crate::protocol::DEFAULT_PORT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +20,14 @@ pub struct Endpoint {
     pub device_id: Option<String>,
     pub name: Option<String>,
     pub source: Source,
+    /// Other addresses the Mac advertised (e.g. Wi-Fi + Thunderbolt Bridge / Ethernet / USB-C link);
+    /// the connection probes all of them and dials the fastest. `host` stays the identity (`key()`).
+    pub alt_hosts: Vec<String>,
 }
 
 impl Endpoint {
     pub fn new(host: &str, port: u16, source: Source) -> Endpoint {
-        Endpoint { host: host.to_string(), port, device_id: None, name: None, source }
+        Endpoint { host: host.to_string(), port, device_id: None, name: None, source, alt_hosts: Vec::new() }
     }
 
     pub fn key(&self) -> String {
@@ -56,6 +61,11 @@ pub fn format_host(host: &str) -> String {
 
 pub fn ws_url(host: &str, port: u16) -> String {
     format!("ws://{}:{}/", format_host(host), port)
+}
+
+/// Lowest round-trip time among probed addresses (`None` = did not answer). Ties keep the earlier one.
+pub fn fastest<T: Clone>(probes: &[(T, Option<Duration>)]) -> Option<(T, Duration)> {
+    probes.iter().filter_map(|(h, rtt)| rtt.map(|r| (h.clone(), r))).min_by_key(|(_, r)| *r)
 }
 
 /// Parses `192.168.1.42:57820`, `my-mac.tailnet.ts.net`, `[fe80::1]:57820`, `ws://host:port/`. Port defaults to 57820.
@@ -109,6 +119,15 @@ mod tests {
         for bad in ["", "   ", "host:", "host:0", "host:70000", "host:12a", "a b", "host/path", ":80", "[::1"] {
             assert_eq!(p(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn picks_lowest_rtt() {
+        let ms = |m| Some(Duration::from_micros(m));
+        let probes = [("10.0.0.5", ms(4_800)), ("169.254.10.2", ms(400)), ("10.0.0.9", None), ("192.168.1.3", ms(400))];
+        assert_eq!(fastest(&probes), Some(("169.254.10.2", Duration::from_micros(400))));
+        assert_eq!(fastest(&[("10.0.0.5", None)]), None);
+        assert_eq!(fastest::<&str>(&[]), None);
     }
 
     #[test]

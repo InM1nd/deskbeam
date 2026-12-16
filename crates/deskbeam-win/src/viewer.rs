@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use deskbeam_core::keymap;
 use deskbeam_core::layout::{self, Layout};
@@ -35,9 +35,6 @@ use crate::video::{self, DecoderMsg, Stats};
 
 const CLASS: windows::core::PCWSTR = w!("DeskBeamViewer");
 const TITLE_TIMER: usize = 1;
-const MOVE_TIMER: usize = 2;
-/// Mouse moves are coalesced to at most ~120 Hz; button / wheel events flush the latest position first.
-const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
 struct Viewer {
     hwnd: HWND,
@@ -63,9 +60,6 @@ struct Viewer {
     buttons_held: u8,
     last_pos: (f64, f64),
     last_mouse: Instant,
-    /// Latest position not yet sent (coalescing), and when the last mouse_move went out.
-    pending_move: Option<(f64, f64)>,
-    last_move_sent: Instant,
 }
 
 thread_local! {
@@ -190,8 +184,6 @@ pub fn open(info: StreamInfo, rt: &tokio::runtime::Handle, store: &Arc<Store>, m
         buttons_held: 0,
         last_pos: (0.5, 0.5),
         last_mouse: Instant::now(),
-        pending_move: None,
-        last_move_sent: Instant::now(),
         info,
     };
     VIEWER.with(|v| *v.borrow_mut() = Some(viewer));
@@ -220,7 +212,6 @@ pub fn close(user: bool) {
     v.audio = None;
     unsafe {
         let _ = KillTimer(v.hwnd, TITLE_TIMER);
-        let _ = KillTimer(v.hwnd, MOVE_TIMER);
         let _ = DestroyWindow(v.hwnd);
         SetThreadExecutionState(ES_CONTINUOUS);
     }
@@ -307,7 +298,8 @@ impl Viewer {
         self.layout = layout::compute(vw, vh, (rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32, self.fill);
     }
 
-    /// `2560×1440 · 60 fps · HEVC · 4.2 ms · 38 Mb/s` (plus ` · CPU` when decoding in software).
+    /// `2560×1440 · 60 fps · HEVC · 4.2 ms · 38 Mb/s · +3 ms net` (plus ` · CPU` when decoding in software).
+    /// `+N ms net`: worst network queueing delay in the last second (see `video::Stats::queue_us`).
     fn stats_line(&self) -> String {
         let st = &self.stats;
         let (w, h) = match (st.width.load(Ordering::Relaxed), st.height.load(Ordering::Relaxed)) {
@@ -315,11 +307,12 @@ impl Viewer {
             s => s,
         };
         let mut line = format!(
-            "{w}×{h} · {} fps · {} · {:.1} ms · {:.0} Mb/s",
+            "{w}×{h} · {} fps · {} · {:.1} ms · {:.0} Mb/s · +{:.0} ms net",
             st.fps.load(Ordering::Relaxed),
             if self.codec == Codec::Hevc { "HEVC" } else { "H.264" },
             st.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
             st.kbps.load(Ordering::Relaxed) as f64 / 1000.0,
+            st.queue_us.load(Ordering::Relaxed) as f64 / 1000.0,
         );
         if !st.hardware.load(Ordering::Relaxed) {
             line.push_str(" · CPU");
@@ -384,7 +377,6 @@ impl Viewer {
     fn set_control(&mut self, on: bool) {
         let on = on && self.mac_control;
         if !on {
-            self.pending_move = None;
             self.release_all();
         }
         self.control_on = on;
@@ -409,16 +401,6 @@ impl Viewer {
         } else {
             self.set_control(!self.control_on);
             self.feedback(if self.control_on { "Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close" } else { "Control OFF · Esc to close" });
-        }
-    }
-
-    fn send_pending_move(&mut self) {
-        if let Some((x, y)) = self.pending_move.take() {
-            unsafe {
-                let _ = KillTimer(self.hwnd, MOVE_TIMER);
-            }
-            self.last_move_sent = Instant::now();
-            self.send(protocol::input_mouse_move(x, y));
         }
     }
 
@@ -506,6 +488,7 @@ impl Viewer {
         let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
         let is_wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
+        let prev = self.last_pos;
         if !is_wheel {
             if let Some(l) = &self.layout {
                 self.last_pos = l.map_point(x, y);
@@ -519,17 +502,13 @@ impl Viewer {
             _ => None,
         };
         if msg == WM_MOUSEMOVE {
-            if self.last_move_sent.elapsed() >= MOVE_INTERVAL {
-                self.pending_move = Some((px, py));
-                self.send_pending_move();
-            } else if self.pending_move.replace((px, py)).is_none() {
-                unsafe {
-                    SetTimer(self.hwnd, MOVE_TIMER, MOVE_INTERVAL.as_millis() as u32, None); // sends the resting position
-                }
+            // Sent straight away: Windows already coalesces WM_MOUSEMOVE to one per input-queue read, and no
+            // timer means the resting position is never held back. Unchanged positions (sub-pixel) are skipped.
+            if (px, py) != prev {
+                self.send(protocol::input_mouse_move(px, py));
             }
             return Action::Handled;
         }
-        self.send_pending_move(); // clicks and wheel never land at a stale position
         match msg {
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as f64;
@@ -667,16 +646,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             Action::Default
         }
-        WM_TIMER if wparam.0 == MOVE_TIMER => {
-            let _ = KillTimer(hwnd, MOVE_TIMER);
-            with(|v| v.send_pending_move());
-            Action::Handled
-        }
         WM_TIMER => {
             with(|v| {
                 v.refresh_status();
-                // Hide the pointer after 2 s without mouse movement (it is in the Mac picture anyway).
-                if v.last_mouse.elapsed().as_secs() >= 2 {
+                // Control OFF: hide the pointer after 2 s without mouse movement (it is in the Mac picture anyway).
+                // Control ON: the Mac hides its own cursor in the stream, so this hardware cursor is the only,
+                // zero-latency one: never hide it.
+                if !v.control_on && v.last_mouse.elapsed().as_secs() >= 2 {
                     let mut pt = POINT::default();
                     let rc = client_rect(v.hwnd);
                     if GetCursorPos(&mut pt).is_ok() && windows::Win32::Graphics::Gdi::ScreenToClient(v.hwnd, &mut pt).as_bool() && pt.x >= rc.left && pt.y >= rc.top && pt.x < rc.right && pt.y < rc.bottom {

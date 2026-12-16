@@ -5,7 +5,7 @@
 - **Single ~5 MB `.exe` in pure Rust** — zero .NET, zero WebView2, zero runtime installs. Native Win32 + Direct3D 11 + Media Foundation + WASAPI.
 - **Hardware GPU decoding (HEVC / H.265 & H.264)** — NV12 → BGRA conversion and BT.709 color-accurate scaling directly on the GPU via `ID3D11VideoProcessor` into a low-latency waitable flip-model swap chain (`MaximumFrameLatency(1)`).
 - **Edge-to-edge fullscreen** on any monitor and DPI scale (100–200%), 2K / 4K / ultrawide.
-- **Mirror (with 16:9 Match PC) & Extend (virtual second display)**, low-latency **Mac system audio** (WASAPI ~30 ms buffer), **remote mouse & keyboard control**, and **bidirectional clipboard sync**.
+- **Mirror (with 16:9 Match PC) & Extend (virtual second display)**, low-latency **Mac system audio** (WASAPI ~55 ms jitter buffer with click-free underrun recovery, MMCSS "Pro Audio" on a dedicated audio socket), **remote mouse & keyboard control**, and **bidirectional clipboard sync**.
 - **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
 - **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
 - **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
