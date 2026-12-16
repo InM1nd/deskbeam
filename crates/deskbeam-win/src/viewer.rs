@@ -1,5 +1,6 @@
 //! The viewer window: borderless fullscreen (or a normal window) on the chosen monitor, showing the
-//! Direct3D swap chain, plus direct Win32 mouse / keyboard capture for remote control of the Mac.
+//! Direct3D swap chain, plus direct Win32 mouse / keyboard capture for remote control of the Mac and the
+//! floating HUD (see `hud.rs`). Hotkeys, HUD buttons and the tray menu all go through the same toggles.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskbeam_core::keymap;
 use deskbeam_core::layout::{self, Layout};
@@ -25,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::audio::AudioPlayer;
 use crate::display::Monitor;
+use crate::hud::{self, HudCmd, HudState, WM_HUD_COMMAND};
+use crate::paint::palette;
 use crate::network::{self, VideoSink};
 use crate::storage::Store;
 use crate::ui::{self, StreamInfo, UiEvent};
@@ -32,6 +35,9 @@ use crate::video::{self, DecoderMsg, Stats};
 
 const CLASS: windows::core::PCWSTR = w!("DeskBeamViewer");
 const TITLE_TIMER: usize = 1;
+const MOVE_TIMER: usize = 2;
+/// Mouse moves are coalesced to at most ~120 Hz; button / wheel events flush the latest position first.
+const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
 struct Viewer {
     hwnd: HWND,
@@ -57,6 +63,9 @@ struct Viewer {
     buttons_held: u8,
     last_pos: (f64, f64),
     last_mouse: Instant,
+    /// Latest position not yet sent (coalescing), and when the last mouse_move went out.
+    pending_move: Option<(f64, f64)>,
+    last_move_sent: Instant,
 }
 
 thread_local! {
@@ -99,11 +108,14 @@ fn monitor_rect(hwnd: HWND) -> RECT {
 
 fn register_class() {
     unsafe {
+        let (icon, icon_small) = ui::app_icons();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: icon,
+            hIconSm: icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH::default(), // the swap chain paints everything
             lpszClassName: CLASS,
@@ -147,6 +159,8 @@ pub fn open(info: StreamInfo, rt: &tokio::runtime::Handle, store: &Arc<Store>, m
         }
     };
 
+    ui::dark_frame(hwnd, palette::BG.colorref(), palette::TEXT.colorref());
+    hud::create(hwnd);
     let stats = Arc::new(Stats::default());
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
     let (video_tx, video_thread) = video::spawn(hwnd, cfg.fill_mode, input_tx.clone(), stats.clone());
@@ -176,6 +190,8 @@ pub fn open(info: StreamInfo, rt: &tokio::runtime::Handle, store: &Arc<Store>, m
         buttons_held: 0,
         last_pos: (0.5, 0.5),
         last_mouse: Instant::now(),
+        pending_move: None,
+        last_move_sent: Instant::now(),
         info,
     };
     VIEWER.with(|v| *v.borrow_mut() = Some(viewer));
@@ -188,12 +204,13 @@ pub fn open(info: StreamInfo, rt: &tokio::runtime::Handle, store: &Arc<Store>, m
         SetTimer(hwnd, TITLE_TIMER, 1000, None);
     }
     bring_to_front();
-    with(|v| v.update_title());
+    with(|v| v.refresh_status());
 }
 
 /// Closes the viewer. `user`: the user closed it (the Mac gets viewer_closed via the app).
 pub fn close(user: bool) {
     let Some(mut v) = VIEWER.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+    hud::destroy();
     v.release_all();
     let _ = v.video_tx.send(DecoderMsg::Stop);
     if let Some(t) = v.video_thread.take() {
@@ -203,6 +220,7 @@ pub fn close(user: bool) {
     v.audio = None;
     unsafe {
         let _ = KillTimer(v.hwnd, TITLE_TIMER);
+        let _ = KillTimer(v.hwnd, MOVE_TIMER);
         let _ = DestroyWindow(v.hwnd);
         SetThreadExecutionState(ES_CONTINUOUS);
     }
@@ -245,7 +263,7 @@ pub fn apply_options(audio: Option<bool>, control: Option<bool>) {
                 v.set_control(c);
             }
         }
-        v.update_title();
+        v.refresh_status();
     });
 }
 
@@ -256,7 +274,7 @@ pub fn on_video_config(codec: Codec, width: u32, height: u32) {
             v.video_size = (width, height);
         }
         v.update_layout();
-        v.update_title();
+        v.refresh_status();
     });
 }
 
@@ -289,7 +307,37 @@ impl Viewer {
         self.layout = layout::compute(vw, vh, (rc.right - rc.left).max(0) as u32, (rc.bottom - rc.top).max(0) as u32, self.fill);
     }
 
-    fn update_title(&self) {
+    /// `2560×1440 · 60 fps · HEVC · 4.2 ms · 38 Mb/s` (plus ` · CPU` when decoding in software).
+    fn stats_line(&self) -> String {
+        let st = &self.stats;
+        let (w, h) = match (st.width.load(Ordering::Relaxed), st.height.load(Ordering::Relaxed)) {
+            (0, _) | (_, 0) => self.video_size,
+            s => s,
+        };
+        let mut line = format!(
+            "{w}×{h} · {} fps · {} · {:.1} ms · {:.0} Mb/s",
+            st.fps.load(Ordering::Relaxed),
+            if self.codec == Codec::Hevc { "HEVC" } else { "H.264" },
+            st.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            st.kbps.load(Ordering::Relaxed) as f64 / 1000.0,
+        );
+        if !st.hardware.load(Ordering::Relaxed) {
+            line.push_str(" · CPU");
+        }
+        line
+    }
+
+    /// Window title + HUD, after any state change and once per second.
+    fn refresh_status(&self) {
+        hud::update(HudState {
+            stats: self.stats_line(),
+            fill: self.fill,
+            muted: self.muted,
+            audio: self.mac_audio,
+            control_on: self.control_on,
+            control_allowed: self.mac_control,
+            fullscreen: self.fullscreen,
+        });
         let fps = self.stats.fps.load(Ordering::Relaxed);
         let (w, h) = match (self.stats.width.load(Ordering::Relaxed), self.stats.height.load(Ordering::Relaxed)) {
             (0, _) | (_, 0) => self.video_size,
@@ -311,10 +359,8 @@ impl Viewer {
     }
 
     fn feedback(&self, text: &str) {
-        self.update_title();
-        if self.fullscreen {
-            ui::post(UiEvent::Notify(text.to_string()));
-        }
+        self.refresh_status();
+        hud::flash(text);
     }
 
     /// Key/button up for everything the Mac still thinks is held.
@@ -338,9 +384,42 @@ impl Viewer {
     fn set_control(&mut self, on: bool) {
         let on = on && self.mac_control;
         if !on {
+            self.pending_move = None;
             self.release_all();
         }
         self.control_on = on;
+    }
+
+    fn toggle_mute(&mut self) {
+        if !self.mac_audio {
+            self.feedback("The Mac is not sending sound");
+            return;
+        }
+        self.muted = !self.muted;
+        if let Some(a) = &self.audio {
+            a.set_muted(self.muted);
+        }
+        ui::post(UiEvent::ViewerPrefs { fill: self.fill, muted: self.muted });
+        self.feedback(if self.muted { "Sound muted" } else { "Sound on" });
+    }
+
+    fn toggle_control(&mut self) {
+        if !self.mac_control {
+            self.feedback("Remote control is turned off on the Mac");
+        } else {
+            self.set_control(!self.control_on);
+            self.feedback(if self.control_on { "Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close" } else { "Control OFF · Esc to close" });
+        }
+    }
+
+    fn send_pending_move(&mut self) {
+        if let Some((x, y)) = self.pending_move.take() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, MOVE_TIMER);
+            }
+            self.last_move_sent = Instant::now();
+            self.send(protocol::input_mouse_move(x, y));
+        }
     }
 
     fn toggle_fill(&mut self) {
@@ -367,12 +446,7 @@ impl Viewer {
             match vk.0 {
                 0x43 /* C */ => {
                     if !repeat {
-                        if !self.mac_control {
-                            self.feedback("Remote control is turned off on the Mac");
-                        } else {
-                            self.set_control(!self.control_on);
-                            self.feedback(if self.control_on { "Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close" } else { "Control OFF · Esc to close" });
-                        }
+                        self.toggle_control();
                     }
                     return Action::Handled;
                 }
@@ -384,12 +458,13 @@ impl Viewer {
                 }
                 0x4D /* M */ => {
                     if !repeat {
-                        self.muted = !self.muted;
-                        if let Some(a) = &self.audio {
-                            a.set_muted(self.muted);
-                        }
-                        ui::post(UiEvent::ViewerPrefs { fill: self.fill, muted: self.muted });
-                        self.feedback(if self.muted { "Sound muted" } else { "Sound on" });
+                        self.toggle_mute();
+                    }
+                    return Action::Handled;
+                }
+                0x48 /* H */ => {
+                    if !repeat {
+                        hud::toggle();
                     }
                     return Action::Handled;
                 }
@@ -443,11 +518,19 @@ impl Viewer {
             WM_RBUTTONDOWN | WM_RBUTTONUP | WM_RBUTTONDBLCLK => Some(2),
             _ => None,
         };
-        match msg {
-            WM_MOUSEMOVE => {
-                // ponytail: one message per WM_MOUSEMOVE (Windows already coalesces moves); add a ~120 Hz cap if a Mac ever chokes.
-                self.send(protocol::input_mouse_move(px, py));
+        if msg == WM_MOUSEMOVE {
+            if self.last_move_sent.elapsed() >= MOVE_INTERVAL {
+                self.pending_move = Some((px, py));
+                self.send_pending_move();
+            } else if self.pending_move.replace((px, py)).is_none() {
+                unsafe {
+                    SetTimer(self.hwnd, MOVE_TIMER, MOVE_INTERVAL.as_millis() as u32, None); // sends the resting position
+                }
             }
+            return Action::Handled;
+        }
+        self.send_pending_move(); // clicks and wheel never land at a stale position
+        match msg {
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as f64;
                 self.send(protocol::input_wheel(0.0, -delta, px, py)); // wheel away = up = negative DOM dy
@@ -502,8 +585,9 @@ fn toggle_fullscreen() {
     with(|v| {
         v.fullscreen = !was_full;
         v.update_layout();
-        v.update_title();
+        v.refresh_status();
     });
+    hud::reposition();
 }
 
 /// Exact monitor rectangle in physical pixels: edge to edge at any DPI scale or resolution.
@@ -522,8 +606,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = v.video_tx.send(DecoderMsg::Resize);
                 v.update_layout();
             });
+            hud::reposition();
             Action::Default
         }
+        WM_MOVE => {
+            hud::reposition();
+            Action::Default
+        }
+        WM_HUD_COMMAND => match HudCmd::from_wparam(wparam.0) {
+            Some(HudCmd::Fill) => {
+                with(|v| v.toggle_fill());
+                Action::Handled
+            }
+            Some(HudCmd::Mute) => {
+                with(|v| v.toggle_mute());
+                Action::Handled
+            }
+            Some(HudCmd::Control) => {
+                with(|v| v.toggle_control());
+                Action::Handled
+            }
+            Some(HudCmd::Fullscreen) => Action::ToggleFullscreen,
+            Some(HudCmd::Close) => Action::Close,
+            None => Action::Handled,
+        },
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
             let full = with(|v| v.fullscreen).unwrap_or(false);
@@ -561,9 +667,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             Action::Default
         }
+        WM_TIMER if wparam.0 == MOVE_TIMER => {
+            let _ = KillTimer(hwnd, MOVE_TIMER);
+            with(|v| v.send_pending_move());
+            Action::Handled
+        }
         WM_TIMER => {
             with(|v| {
-                v.update_title();
+                v.refresh_status();
                 // Hide the pointer after 2 s without mouse movement (it is in the Mac picture anyway).
                 if v.last_mouse.elapsed().as_secs() >= 2 {
                     let mut pt = POINT::default();

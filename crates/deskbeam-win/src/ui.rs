@@ -9,10 +9,23 @@ use std::sync::Mutex;
 
 use deskbeam_core::endpoint::Endpoint;
 use deskbeam_core::protocol::Codec;
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontW, HFONT, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS};
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, PostMessageW, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_SETFOREGROUND, MB_TOPMOST, WM_APP};
+use std::sync::OnceLock;
+
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetTextFaceW, SelectObject, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FONT_QUALITY,
+    HDC, HFONT, OUT_DEFAULT_PRECIS,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, LoadImageW, MessageBoxW, PostMessageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_SETFOREGROUND,
+    MB_TOPMOST, SM_CXICON, SM_CXSMICON, WM_APP,
+};
 
 use crate::updater::UpdateInfo;
 
@@ -66,10 +79,10 @@ pub enum UiEvent {
     InstallUpdate(UpdateInfo),
     UpdateDownloaded(Result<PathBuf, String>),
     OpenPairDialog,
-    /// Short feedback for a viewer hotkey while fullscreen (no title bar to show it in).
-    Notify(String),
     /// The viewer changed the default Fit/Fill or mute state.
     ViewerPrefs { fill: bool, muted: bool },
+    /// Clipboard text the Mac sent (Protocol §2.8).
+    ClipboardFromMac(String),
 }
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -119,17 +132,67 @@ pub fn message_box(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> 
     unsafe { MessageBoxW(owner.unwrap_or_default(), &HSTRING::from(text), &HSTRING::from("DeskBeam"), style | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
-/// Segoe UI 9pt at `dpi`.
-pub fn ui_font(dpi: u32, bold: bool) -> HFONT {
-    let height = -((9 * dpi as i32 + 36) / 72);
-    let weight = if bold { 600 } else { FW_NORMAL.0 as i32 };
+/// `pt`-point font at `dpi`, the first installed face of `faces` (Windows 10 has no "Segoe UI Variable":
+/// GDI would silently substitute another face, so every candidate is verified with GetTextFaceW).
+pub fn font(dpi: u32, pt: f32, weight: i32, faces: &[&str], quality: FONT_QUALITY) -> HFONT {
+    let height = -((pt * dpi as f32 / 72.0).round() as i32);
     unsafe {
-        CreateFontW(
-            height, 0, 0, 0, weight, 0, 0, 0,
-            DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32, FF_DONTCARE.0 as u32, &HSTRING::from("Segoe UI"),
-        )
+        let dc = CreateCompatibleDC(HDC::default());
+        let mut chosen = HFONT::default();
+        for (i, face) in faces.iter().enumerate() {
+            let f = CreateFontW(
+                height, 0, 0, 0, weight, 0, 0, 0,
+                DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32,
+                quality.0 as u32, FF_DONTCARE.0 as u32, &HSTRING::from(*face),
+            );
+            let old = SelectObject(dc, f);
+            let mut buf = [0u16; 64];
+            GetTextFaceW(dc, Some(&mut buf));
+            SelectObject(dc, old);
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let got = String::from_utf16_lossy(&buf[..n]);
+            if got.eq_ignore_ascii_case(face) || i + 1 == faces.len() {
+                chosen = f;
+                break;
+            }
+            let _ = DeleteObject(f);
+        }
+        let _ = DeleteDC(dc);
+        chosen
     }
+}
+
+pub const UI_FACES: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
+pub const DISPLAY_FACES: &[&str] = &["Segoe UI Variable Display", "Segoe UI"];
+pub const MONO_FACES: &[&str] = &["Cascadia Mono", "Consolas"];
+
+/// The embedded application icon (resource 1 from build.rs) at the large and small system sizes. Loaded once,
+/// kept for the life of the process.
+pub fn app_icons() -> (HICON, HICON) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let (big, small) = *ICONS.get_or_init(|| unsafe {
+        let load = |cx: i32| {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            LoadImageW(inst, PCWSTR(1 as *const u16), IMAGE_ICON, cx, cx, LR_DEFAULTCOLOR).map(|h| h.0 as isize).unwrap_or(0)
+        };
+        (load(GetSystemMetrics(SM_CXICON)), load(GetSystemMetrics(SM_CXSMICON)))
+    });
+    (HICON(big as *mut _), HICON(small as *mut _))
+}
+
+fn dwm_set(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: u32) -> bool {
+    unsafe { DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const _, 4).is_ok() }
+}
+
+/// Windows 11 dark title bar in the app palette with rounded corners (each attribute is ignored where unsupported).
+pub fn dark_frame(hwnd: HWND, caption: COLORREF, text: COLORREF) {
+    // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 20H1+); 19 on older Windows 10 builds.
+    if !dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1) {
+        dwm_set(hwnd, DWMWINDOWATTRIBUTE(19), 1);
+    }
+    dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+    dwm_set(hwnd, DWMWA_CAPTION_COLOR, caption.0);
+    dwm_set(hwnd, DWMWA_TEXT_COLOR, text.0);
 }
 
 pub fn loword(v: usize) -> u16 {

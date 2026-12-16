@@ -20,7 +20,7 @@ use crate::storage::{self, Store};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Status, UiEvent, WM_APP_EVENT, WM_TRAY};
 use crate::updater::{self, UpdateInfo};
-use crate::{dialogs, display, video, viewer};
+use crate::{clipboard, dialogs, display, video, viewer};
 
 const CLASS: PCWSTR = w!("DeskBeamApp");
 const UPDATE_TIMER: usize = 1;
@@ -43,6 +43,8 @@ struct App {
     pending_pair: Option<Endpoint>,
     balloon_action: Option<BalloonAction>,
     update_busy: bool,
+    /// Decoders this PC advertises, for the Settings status card ("HEVC · H.264").
+    codecs: String,
 }
 
 thread_local! {
@@ -57,10 +59,13 @@ pub fn run() {
     let hwnd = unsafe {
         let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
         let _ = InitCommonControlsEx(&icc);
+        let (icon, icon_small) = ui::app_icons();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: icon,
+            hIconSm: icon_small,
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -81,6 +86,8 @@ pub fn run() {
     let store = Store::load();
     storage::refresh_autostart();
     let codecs = video::probe_codecs();
+    let codecs_label = codecs.iter().map(|c| if *c == deskbeam_core::protocol::Codec::Hevc { "HEVC" } else { "H.264" }).collect::<Vec<_>>().join(" · ");
+    clipboard::listen(hwnd);
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -113,6 +120,7 @@ pub fn run() {
             pending_pair: None,
             balloon_action: None,
             update_busy: false,
+            codecs: codecs_label,
         })
     });
 
@@ -178,6 +186,15 @@ impl App {
         self.tray.balloon(title, text, false);
     }
 
+    fn open_settings(&self) {
+        dialogs::open_settings(self.store.clone(), self.status, &self.status_text, &self.codecs);
+    }
+
+    /// Clipboard sync is on and a Mac is authenticated.
+    fn clipboard_live(&self) -> bool {
+        matches!(self.status, Status::Connected | Status::Streaming) && self.store.get().sync_clipboard
+    }
+
     fn open_pair(&self) {
         dialogs::open_pair(self.net.clone(), self.disc.discovered(), self.pending_pair.clone());
     }
@@ -198,6 +215,7 @@ impl App {
             UiEvent::Status(status, text) => {
                 self.status = status;
                 self.tray.update(tray_state(status), &text);
+                dialogs::settings_status(status, &text);
                 self.status_text = text;
             }
             UiEvent::PairingRequired { name, endpoint, notify } => {
@@ -227,7 +245,7 @@ impl App {
             }
             UiEvent::Menu(cmd) => match cmd {
                 tray::CMD_PAIR => self.open_pair(),
-                tray::CMD_SETTINGS => dialogs::open_settings(self.store.clone()),
+                tray::CMD_SETTINGS => self.open_settings(),
                 tray::CMD_FILL => {
                     if !viewer::toggle_fill() {
                         self.store.update(|c| c.fill_mode = !c.fill_mode);
@@ -243,7 +261,7 @@ impl App {
                 } else if self.store.get().paired_macs.is_empty() || self.status == Status::PairingRequired {
                     self.open_pair();
                 } else {
-                    dialogs::open_settings(self.store.clone());
+                    self.open_settings();
                 }
             }
             UiEvent::BalloonClicked => match self.balloon_action.take() {
@@ -309,11 +327,15 @@ impl App {
                 }
             }
             UiEvent::OpenPairDialog => self.open_pair(),
-            UiEvent::Notify(text) => self.tray.balloon("DeskBeam", &text, true),
             UiEvent::ViewerPrefs { fill, muted } => self.store.update(|c| {
                 c.fill_mode = fill;
                 c.muted = muted;
             }),
+            UiEvent::ClipboardFromMac(text) => {
+                if self.clipboard_live() {
+                    clipboard::apply_remote(ui::app_hwnd(), &text);
+                }
+            }
         }
     }
 }
@@ -351,6 +373,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 WM_LBUTTONDBLCLK => ui::post(UiEvent::TrayDoubleClick),
                 NIN_BALLOONUSERCLICK => ui::post(UiEvent::BalloonClicked),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            if with(|a| a.clipboard_live()).unwrap_or(false) {
+                if let Some(text) = clipboard::on_update(hwnd) {
+                    with(|a| {
+                        let _ = a.net.send(NetCmd::Clipboard(text));
+                    });
+                }
             }
             LRESULT(0)
         }

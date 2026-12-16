@@ -13,3 +13,7 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# examples/gen_ico.rs only (PNG compression for the 256 px icon image)
+miniz_oxide = "0.8"

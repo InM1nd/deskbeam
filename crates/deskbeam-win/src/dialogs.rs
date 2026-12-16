@@ -1,27 +1,37 @@
-//! "Pair with Mac" and "Settings" windows: plain Win32 controls (Segoe UI, system theme) built in code.
+//! "Pair with Mac" and "Settings": dark Windows 11 (Fluent) windows built in code.
+//!
+//! The window paints its own background, rounded cards, text, badges and input fields (double-buffered,
+//! anti-aliased via `paint::Canvas`). Pill toggles and buttons are owner-drawn BUTTON controls, so focus, Tab,
+//! Space and Enter / Esc keep working through `IsDialogMessageW`; combo boxes use the system dark theme;
+//! edits are borderless children inside painted fields. Dark title bar + rounded corners via DWM.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use deskbeam_core::endpoint::{parse_host_port, Endpoint, Source};
+use deskbeam_core::endpoint::{format_host, parse_host_port, Endpoint, Source};
 use deskbeam_core::protocol;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetSysColor, GetSysColorBrush, MonitorFromPoint, SetBkColor, COLOR_WINDOW, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, MonitorFromPoint, SetBkColor, SetTextColor, CLEARTYPE_QUALITY, DT_BOTTOM,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_LIMITTEXT, EM_SETCUEBANNER};
+use windows::Win32::UI::Controls::{
+    SetWindowTheme, DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::display;
 use crate::network::NetCmd;
+use crate::paint::{palette, Canvas, Rgb};
 use crate::storage::{self, Store};
-use crate::ui::{self, UiEvent};
+use crate::ui::{self, Status, UiEvent};
 
 const CLASS: PCWSTR = w!("DeskBeamDialog");
 const ID_OK: i32 = 1; // IDOK: Enter
@@ -37,70 +47,432 @@ const ID_SWAP: i32 = 23;
 const ID_AUTOSTART: i32 = 24;
 const ID_AUTOUPDATE: i32 = 25;
 const ID_MANUAL: i32 = 26;
-const ID_PAIRED: i32 = 27;
-const ID_UNPAIR: i32 = 28;
+const ID_CLIPBOARD: i32 = 27;
 const ID_UPDATES: i32 = 29;
+const ID_PAIR_MAC: i32 = 30;
+const ID_HEADLINE: i32 = 31;
+const ID_FORGET: i32 = 100; // + paired Mac index
+const ID_MAC_ROW: i32 = 200; // + paired Mac index
 const CLOSE_TIMER: usize = 1;
+const AMBER: Rgb = Rgb::hex(0xFBBF24);
 
-// ------------------------------------------------------------------ small Win32 control helpers
+// ------------------------------------------------------------------ form: painted surface + owner-drawn controls
 
-struct Builder {
-    parent: HWND,
-    font: HFONT,
-    scale: f64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Primary,
+    Surface,
+    Toggle,
 }
 
-impl Builder {
-    fn px(&self, v: i32) -> i32 {
-        (v as f64 * self.scale).round() as i32
+struct Ctl {
+    id: i32,
+    hwnd: HWND,
+    look: Look,
+    text: String,
+    sub: String,
+    on: bool,
+    bg: Rgb,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Text {
+    Title,
+    Heading,
+    Body,
+    Small,
+    Caption,
+}
+
+struct Label {
+    id: i32,
+    rect: (f32, f32, f32, f32),
+    text: String,
+    kind: Text,
+    color: Rgb,
+}
+
+struct Field {
+    rect: (f32, f32, f32, f32),
+    edit: HWND,
+}
+
+struct Fonts {
+    title: HFONT,
+    heading: HFONT,
+    body: HFONT,
+    body_bold: HFONT,
+    small: HFONT,
+    caption: HFONT,
+    mono: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Fonts {
+        let f = |pt: f32, weight: i32, faces: &[&str]| ui::font(dpi, pt, weight, faces, CLEARTYPE_QUALITY);
+        Fonts {
+            title: f(15.0, 600, ui::DISPLAY_FACES),
+            heading: f(11.0, 600, ui::UI_FACES),
+            body: f(10.0, 400, ui::UI_FACES),
+            body_bold: f(10.0, 600, ui::UI_FACES),
+            small: f(8.5, 400, ui::UI_FACES),
+            caption: f(8.0, 700, ui::UI_FACES),
+            mono: f(20.0, 600, ui::MONO_FACES),
+        }
+    }
+
+    fn of(&self, kind: Text) -> HFONT {
+        match kind {
+            Text::Title => self.title,
+            Text::Heading => self.heading,
+            Text::Body => self.body,
+            Text::Small => self.small,
+            Text::Caption => self.caption,
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.title, self.heading, self.body, self.body_bold, self.small, self.caption, self.mono] {
+            unsafe {
+                let _ = DeleteObject(f);
+            }
+        }
+    }
+}
+
+struct Form {
+    hwnd: HWND,
+    scale: f32,
+    fonts: Fonts,
+    cards: Vec<(f32, f32, f32, f32)>,
+    labels: Vec<Label>,
+    fields: Vec<Field>,
+    ctls: Vec<Ctl>,
+    /// Status dot (centre x, centre y, colour) and badges (x, y, text) of the Settings status card.
+    dot: Option<(f32, f32, Rgb)>,
+    badges: Vec<(f32, f32, String)>,
+    bg_brush: HBRUSH,
+    field_brush: HBRUSH,
+}
+
+impl Drop for Form {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            let _ = DeleteObject(self.bg_brush);
+            let _ = DeleteObject(self.field_brush);
+        }
+    }
+}
+
+thread_local! {
+    /// The owner-drawn control under the pointer (one pointer, so one global).
+    static HOVER: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Hover tracking for owner-drawn buttons, and double-clicks treated as clicks (fast toggling).
+unsafe extern "system" fn button_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let old = HOVER.with(|h| h.replace(hwnd.0 as isize));
+            if old != hwnd.0 as isize {
+                if old != 0 {
+                    let _ = InvalidateRect(HWND(old as *mut c_void), None, false);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+        WM_MOUSELEAVE => {
+            if HOVER.with(|h| h.get()) == hwnd.0 as isize {
+                HOVER.with(|h| h.set(0));
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_LBUTTONDBLCLK => return DefSubclassProc(hwnd, WM_LBUTTONDOWN, wparam, lparam),
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+impl Form {
+    /// Top-level window of `w`×`h` client size (96-DPI units), centred on the primary monitor at its DPI.
+    fn new(title: &str, w: f32, h: f32) -> Option<Form> {
+        register_class();
+        unsafe {
+            let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let (mut dpi, mut dy) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+            let dpi = dpi.max(96);
+            let scale = dpi as f32 / 96.0;
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            let ex = WS_EX_CONTROLPARENT;
+            let mut rc = RECT { left: 0, top: 0, right: (w * scale).round() as i32, bottom: (h * scale).round() as i32 };
+            let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex, dpi);
+            let m = display::preferred(None).rect;
+            let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
+            let x = m.left + ((m.right - m.left) - ww) / 2;
+            let y = m.top + ((m.bottom - m.top) - wh) / 2;
+            let hwnd = CreateWindowExW(ex, CLASS, &HSTRING::from(title), style, x, y, ww, wh, None, None, GetModuleHandleW(None).unwrap_or_default(), None).ok()?;
+            ui::dark_frame(hwnd, palette::BG.colorref(), palette::TEXT.colorref());
+            Some(Form {
+                hwnd,
+                scale,
+                fonts: Fonts::new(dpi),
+                cards: Vec::new(),
+                labels: Vec::new(),
+                fields: Vec::new(),
+                ctls: Vec::new(),
+                dot: None,
+                badges: Vec::new(),
+                bg_brush: CreateSolidBrush(palette::BG.colorref()),
+                field_brush: CreateSolidBrush(palette::FIELD.colorref()),
+            })
+        }
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.scale).round() as i32
+    }
+
+    fn rect(&self, (x, y, w, h): (f32, f32, f32, f32)) -> RECT {
+        RECT { left: self.px(x), top: self.px(y), right: self.px(x + w), bottom: self.px(y + h) }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, class: &str, text: &str, style: i32, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
+    fn child(&self, class: PCWSTR, text: &str, style: u32, x: f32, y: f32, w: f32, h: f32, id: i32, font: HFONT) -> HWND {
         unsafe {
             let hwnd = CreateWindowExW(
-                ex,
-                &HSTRING::from(class),
+                WINDOW_EX_STYLE::default(),
+                class,
                 &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
                 self.px(x),
                 self.px(y),
                 self.px(w),
                 self.px(h),
-                self.parent,
+                self.hwnd,
                 HMENU(id as isize as *mut c_void),
                 GetModuleHandleW(None).unwrap_or_default(),
                 None,
             )
             .unwrap_or_default();
-            SendMessageW(hwnd, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+            SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             hwnd
         }
     }
 
-    fn label(&self, text: &str, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
-        self.add("STATIC", text, 0, WINDOW_EX_STYLE::default(), x, y, w, h, id)
+    fn card(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.cards.push((x, y, w, h));
     }
 
-    fn button(&self, text: &str, x: i32, y: i32, w: i32, id: i32, default: bool) -> HWND {
-        let style = WS_TABSTOP.0 as i32 | if default { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON };
-        self.add("BUTTON", text, style, WINDOW_EX_STYLE::default(), x, y, w, 28, id)
+    fn label(&mut self, id: i32, x: f32, y: f32, w: f32, h: f32, text: &str, kind: Text, color: Rgb) {
+        self.labels.push(Label { id, rect: (x, y, w, h), text: text.to_string(), kind, color });
     }
 
-    fn check(&self, text: &str, x: i32, y: i32, w: i32, id: i32, checked: bool) -> HWND {
-        let h = self.add("BUTTON", text, WS_TABSTOP.0 as i32 | BS_AUTOCHECKBOX, WINDOW_EX_STYLE::default(), x, y, w, 22, id);
-        set_check(h, checked);
-        h
+    fn set_label(&mut self, id: i32, text: &str, color: Rgb) {
+        let mut dirty = None;
+        if let Some(l) = self.labels.iter_mut().find(|l| l.id == id) {
+            l.text = text.to_string();
+            l.color = color;
+            dirty = Some(l.rect);
+        }
+        if let Some(r) = dirty {
+            let rc = self.rect(r);
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, Some(&rc), false);
+            }
+        }
     }
 
-    fn edit(&self, text: &str, style: i32, x: i32, y: i32, w: i32, id: i32) -> HWND {
-        self.add("EDIT", text, WS_TABSTOP.0 as i32 | ES_AUTOHSCROLL | style, WS_EX_CLIENTEDGE, x, y, w, 24, id)
+    #[allow(clippy::too_many_arguments)]
+    fn control(&mut self, id: i32, look: Look, text: &str, sub: &str, on: bool, x: f32, y: f32, w: f32, h: f32, bg: Rgb) -> HWND {
+        let hwnd = self.child(w!("BUTTON"), text, (WS_TABSTOP.0 as i32 | BS_OWNERDRAW) as u32, x, y, w, h, id, self.fonts.body);
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(button_subclass), 1, 0);
+        }
+        self.ctls.push(Ctl { id, hwnd, look, text: text.to_string(), sub: sub.to_string(), on, bg });
+        hwnd
     }
 
-    fn combo(&self, x: i32, y: i32, w: i32, id: i32) -> HWND {
-        self.add("COMBOBOX", "", WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32 | CBS_DROPDOWNLIST | CBS_HASSTRINGS, WINDOW_EX_STYLE::default(), x, y, w, 240, id)
+    fn button(&mut self, id: i32, primary: bool, text: &str, x: f32, y: f32, w: f32, h: f32, bg: Rgb) -> HWND {
+        self.control(id, if primary { Look::Primary } else { Look::Surface }, text, "", false, x, y, w, h, bg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn toggle(&mut self, id: i32, text: &str, sub: &str, on: bool, x: f32, y: f32, w: f32) -> HWND {
+        self.control(id, Look::Toggle, text, sub, on, x, y, w, 44.0, palette::CARD)
+    }
+
+    /// Painted rounded field with a borderless edit inside, vertically centred.
+    fn field(&mut self, id: i32, x: f32, y: f32, w: f32, h: f32, text: &str, cue: &str, style: i32, mono: bool) -> HWND {
+        let font = if mono { self.fonts.mono } else { self.fonts.body };
+        let text_h = Canvas::new(1, 1).map(|c| c.measure("Ag", font).1).unwrap_or(self.px(18.0)) as f32 / self.scale;
+        let eh = text_h + 2.0;
+        let edit = self.child(w!("EDIT"), text, (WS_TABSTOP.0 as i32 | ES_AUTOHSCROLL | style) as u32, x + 12.0, y + (h - eh) / 2.0, w - 24.0, eh, id, font);
+        if !cue.is_empty() {
+            let s = HSTRING::from(cue);
+            send(edit, EM_SETCUEBANNER, 1, s.as_ptr() as isize);
+        }
+        self.fields.push(Field { rect: (x, y, w, h), edit });
+        edit
+    }
+
+    fn combo(&mut self, id: i32, x: f32, y: f32, w: f32) -> HWND {
+        let style = WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32 | CBS_DROPDOWNLIST | CBS_HASSTRINGS;
+        let combo = self.child(w!("COMBOBOX"), "", style as u32, x, y, w, 260.0, id, self.fonts.body);
+        unsafe {
+            let _ = SetWindowTheme(combo, w!("DarkMode_CFD"), PCWSTR::null());
+        }
+        send(combo, CB_SETITEMHEIGHT, usize::MAX, self.px(26.0) as isize); // selection field height (wparam -1)
+        combo
+    }
+
+    fn ctl(&self, id: i32) -> Option<&Ctl> {
+        self.ctls.iter().find(|c| c.id == id)
+    }
+
+    fn is_on(&self, id: i32) -> bool {
+        self.ctl(id).is_some_and(|c| c.on)
+    }
+
+    fn flip(&mut self, id: i32) {
+        if let Some(c) = self.ctls.iter_mut().find(|c| c.id == id && c.look == Look::Toggle) {
+            c.on = !c.on;
+            unsafe {
+                let _ = InvalidateRect(c.hwnd, None, false);
+            }
+        }
+    }
+
+    fn set_ctl_text(&mut self, id: i32, text: &str) {
+        if let Some(c) = self.ctls.iter_mut().find(|c| c.id == id) {
+            c.text = text.to_string();
+            unsafe {
+                let _ = InvalidateRect(c.hwnd, None, false);
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn paint(&self) {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            if let Some(mut c) = Canvas::new(rc.right, rc.bottom) {
+                c.clear(palette::BG);
+                let s = self.scale;
+                for &(x, y, w, h) in &self.cards {
+                    c.card(x * s, y * s, w * s, h * s, 10.0 * s, palette::CARD, palette::BORDER, 1.0);
+                }
+                let focus = GetFocus();
+                for f in &self.fields {
+                    let (x, y, w, h) = f.rect;
+                    let border = if focus == f.edit { palette::ACCENT } else { palette::BORDER };
+                    c.card(x * s, y * s, w * s, h * s, 6.0 * s, palette::FIELD, border, if focus == f.edit { 1.5 } else { 1.0 });
+                }
+                if let Some((x, y, color)) = self.dot {
+                    c.glow(x * s - 5.0 * s, y * s - 5.0 * s, 10.0 * s, 10.0 * s, 5.0 * s, 6.0 * s, color, 0.35);
+                    c.circle(x * s, y * s, 5.0 * s, color, 1.0);
+                }
+                for (x, y, text) in &self.badges {
+                    let (tw, _) = c.measure(text, self.fonts.small);
+                    let (bw, bh) = (tw as f32 + 16.0 * s, 20.0 * s);
+                    c.card(x * s, y * s, bw, bh, bh / 2.0, palette::SURFACE, palette::SURFACE_BORDER, 1.0);
+                    let r = RECT { left: (x * s) as i32, top: (y * s) as i32, right: (x * s + bw) as i32, bottom: (y * s + bh) as i32 };
+                    c.text(text, r, self.fonts.small, palette::MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                for l in &self.labels {
+                    let flags = match l.kind {
+                        Text::Title | Text::Heading | Text::Caption => DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                        _ => DT_LEFT | DT_WORDBREAK,
+                    };
+                    c.text(&l.text, self.rect(l.rect), self.fonts.of(l.kind), l.color, flags | DT_NOPREFIX);
+                }
+                c.blit_to(hdc, 0, 0);
+            }
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    fn draw_item(&self, dis: &DRAWITEMSTRUCT) -> bool {
+        let Some(ctl) = self.ctl(dis.CtlID as i32) else { return false };
+        let r = dis.rcItem;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let Some(mut c) = Canvas::new(w, h) else { return false };
+        let s = self.scale;
+        let (wf, hf) = (w as f32, h as f32);
+        let st = dis.itemState.0;
+        let hover = HOVER.with(|v| v.get()) == ctl.hwnd.0 as isize;
+        let pressed = st & ODS_SELECTED.0 != 0;
+        let disabled = st & ODS_DISABLED.0 != 0;
+        let focus_ring = st & ODS_FOCUS.0 != 0 && st & ODS_NOFOCUSRECT.0 == 0;
+        c.clear(ctl.bg);
+        let radius = 6.0 * s;
+        if focus_ring {
+            c.round_rect(0.0, 0.0, wf, hf, radius + 1.0, palette::ACCENT, 1.0);
+            c.round_rect(2.0, 2.0, wf - 4.0, hf - 4.0, radius - 1.0, ctl.bg, 1.0);
+        }
+        match ctl.look {
+            Look::Primary | Look::Surface => {
+                let inset = if focus_ring { 3.0 } else { 0.0 };
+                let (fill, border, fg) = match (ctl.look, disabled) {
+                    (_, true) => (palette::SURFACE, palette::SURFACE_BORDER, palette::DISABLED),
+                    (Look::Primary, _) => {
+                        let f = if pressed { palette::ACCENT_PRESSED } else if hover { palette::ACCENT_HOVER } else { palette::ACCENT };
+                        (f, f, palette::ON_ACCENT)
+                    }
+                    _ => {
+                        let f = if pressed { palette::SURFACE } else if hover { palette::SURFACE_HOVER } else { palette::SURFACE };
+                        (f, palette::SURFACE_BORDER, palette::TEXT)
+                    }
+                };
+                c.card(inset, inset, wf - 2.0 * inset, hf - 2.0 * inset, radius, fill, border, 1.0);
+                let font = if ctl.look == Look::Primary { self.fonts.body_bold } else { self.fonts.body };
+                c.text(&ctl.text, RECT { left: 0, top: 0, right: w, bottom: h }, font, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            Look::Toggle => {
+                if hover && !focus_ring {
+                    c.round_rect(0.0, 0.0, wf, hf, radius, palette::ROW_HOVER, 1.0);
+                }
+                let pad = 12.0 * s;
+                let (sw, sh) = (40.0 * s, 20.0 * s);
+                let (sx, sy) = (wf - pad - sw, (hf - sh) / 2.0);
+                let text_r = sx as i32 - (8.0 * s) as i32;
+                let fg = if disabled { palette::DISABLED } else { palette::TEXT };
+                let mid = h / 2;
+                if ctl.sub.is_empty() {
+                    c.text(&ctl.text, RECT { left: pad as i32, top: 0, right: text_r, bottom: h }, self.fonts.body, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                } else {
+                    c.text(&ctl.text, RECT { left: pad as i32, top: 0, right: text_r, bottom: mid + (1.0 * s) as i32 }, self.fonts.body, fg, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_BOTTOM);
+                    c.text(&ctl.sub, RECT { left: pad as i32, top: mid + (2.0 * s) as i32, right: text_r, bottom: h }, self.fonts.small, palette::MUTED, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                }
+                if ctl.on {
+                    let fill = if hover { palette::ACCENT_HOVER } else { palette::ACCENT };
+                    c.round_rect(sx, sy, sw, sh, sh / 2.0, fill, 1.0);
+                    c.circle(sx + sw - sh / 2.0, sy + sh / 2.0, 7.0 * s, palette::ON_ACCENT, 1.0);
+                } else {
+                    c.card(sx, sy, sw, sh, sh / 2.0, palette::TOGGLE_OFF, palette::SURFACE_BORDER.mix(palette::MUTED, if hover { 0.4 } else { 0.0 }), 1.0);
+                    c.circle(sx + sh / 2.0, sy + sh / 2.0, 6.0 * s, palette::MUTED, 1.0);
+                }
+            }
+        }
+        c.blit_to(dis.hDC, r.left, r.top);
+        true
     }
 }
+
+// ------------------------------------------------------------------ small Win32 helpers
 
 fn text_of(hwnd: HWND) -> String {
     unsafe {
@@ -108,12 +480,6 @@ fn text_of(hwnd: HWND) -> String {
         let mut buf = vec![0u16; len + 1];
         let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
         String::from_utf16_lossy(&buf[..n])
-    }
-}
-
-fn set_text(hwnd: HWND, text: &str) {
-    unsafe {
-        let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
     }
 }
 
@@ -126,14 +492,6 @@ fn add_item(hwnd: HWND, msg: u32, text: &str) {
     send(hwnd, msg, 0, s.as_ptr() as isize);
 }
 
-fn set_check(hwnd: HWND, on: bool) {
-    send(hwnd, BM_SETCHECK, if on { BST_CHECKED.0 } else { BST_UNCHECKED.0 } as usize, 0);
-}
-
-fn is_checked(hwnd: HWND) -> bool {
-    send(hwnd, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED.0
-}
-
 fn enable(hwnd: HWND, on: bool) {
     unsafe {
         let _ = EnableWindow(hwnd, on);
@@ -142,37 +500,18 @@ fn enable(hwnd: HWND, on: bool) {
 
 fn register_class() {
     unsafe {
+        let (icon, icon_small) = ui::app_icons();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: icon,
+            hIconSm: icon_small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassExW(&wc);
-    }
-}
-
-/// Top-level dialog window of `w`×`h` client size (96-DPI units), centered on the primary monitor at its DPI.
-fn create_window(title: &str, w: i32, h: i32) -> Option<Builder> {
-    register_class();
-    unsafe {
-        let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let (mut dpi, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-        let scale = dpi.max(96) as f64 / 96.0;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let ex = WS_EX_CONTROLPARENT;
-        let mut rc = RECT { left: 0, top: 0, right: (w as f64 * scale) as i32, bottom: (h as f64 * scale) as i32 };
-        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, ex, dpi);
-        let m = display::preferred(None).rect;
-        let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
-        let x = m.left + ((m.right - m.left) - ww) / 2;
-        let y = m.top + ((m.bottom - m.top) - wh) / 2;
-        let hwnd = CreateWindowExW(ex, CLASS, &HSTRING::from(title), style, x, y, ww, wh, None, None, GetModuleHandleW(None).unwrap_or_default(), None).ok()?;
-        Some(Builder { parent: hwnd, font: ui::ui_font(dpi.max(96), false), scale })
     }
 }
 
@@ -181,13 +520,6 @@ fn show(hwnd: HWND, focus: HWND) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(focus);
-    }
-}
-
-fn destroy(hwnd: HWND, font: HFONT) {
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-        let _ = DeleteObject(font);
     }
 }
 
@@ -208,15 +540,24 @@ pub fn is_dialog_message(msg: &MSG) -> bool {
     false
 }
 
+fn with_form<R>(hwnd: HWND, f: impl FnOnce(&mut Form) -> R) -> Option<R> {
+    let raw = hwnd.0 as isize;
+    if PAIR_HWND.with(Cell::get) == raw {
+        PAIR.with(|p| p.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|d| f(&mut d.form))))
+    } else if SETTINGS_HWND.with(Cell::get) == raw {
+        SETTINGS.with(|p| p.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|d| f(&mut d.form))))
+    } else {
+        None
+    }
+}
+
 // ------------------------------------------------------------------ Pair with Mac
 
 struct PairDialog {
-    hwnd: HWND,
-    font: HFONT,
+    form: Form,
     combo: HWND,
     host: HWND,
     code: HWND,
-    status: HWND,
     pair: HWND,
     items: Vec<Endpoint>,
     net: UnboundedSender<NetCmd>,
@@ -234,25 +575,29 @@ pub fn open_pair(net: UnboundedSender<NetCmd>, discovered: Vec<Endpoint>, pendin
         show(h, h);
         return;
     }
-    let Some(b) = create_window("Pair with Mac", 440, 238) else { return };
-    b.label("Start pairing in DeskBeam on your Mac, then enter the 6-digit code it shows.", 16, 14, 408, 20, 0);
-    b.label("Mac:", 16, 49, 100, 20, 0);
-    let combo = b.combo(120, 45, 304, ID_COMBO);
-    b.label("Or address:", 16, 85, 100, 20, 0);
-    let host = b.edit("", 0, 120, 81, 304, ID_HOST);
-    add_item(host, EM_SETCUEBANNER, "192.168.1.42:57820 or my-mac.tailnet.ts.net");
-    b.label("Pairing code:", 16, 121, 100, 20, 0);
-    let code = b.edit("", ES_NUMBER, 120, 117, 120, ID_CODE);
-    send(code, EM_LIMITTEXT, 6, 0);
-    let status = b.label("", 16, 156, 408, 36, ID_STATUS);
-    let pair = b.button("Pair", 248, 198, 86, ID_OK, true);
-    b.button("Close", 342, 198, 82, ID_CANCEL, false);
+    let Some(mut f) = Form::new("Pair with Mac", 440.0, 452.0) else { return };
+    f.label(0, 24.0, 20.0, 392.0, 30.0, "Pair with your Mac", Text::Title, palette::TEXT);
+    f.label(0, 24.0, 54.0, 392.0, 40.0, "In Cyclop on your Mac, start DeskBeam pairing, then enter the 6-digit code it shows.", Text::Small, palette::MUTED);
 
-    let mut d = PairDialog { hwnd: b.parent, font: b.font, combo, host, code, status, pair, items: Vec::new(), net, busy: false };
+    f.card(20.0, 100.0, 400.0, 240.0);
+    f.label(0, 36.0, 114.0, 368.0, 16.0, "MAC", Text::Caption, palette::MUTED);
+    let combo = f.combo(ID_COMBO, 36.0, 134.0, 368.0);
+    f.label(0, 36.0, 180.0, 368.0, 16.0, "OR ADDRESS", Text::Caption, palette::MUTED);
+    let host = f.field(ID_HOST, 36.0, 200.0, 368.0, 36.0, "", "192.168.1.42:57820 or my-mac.tailnet.ts.net", 0, false);
+    f.label(0, 36.0, 248.0, 368.0, 16.0, "PAIRING CODE", Text::Caption, palette::MUTED);
+    let code = f.field(ID_CODE, 36.0, 268.0, 368.0, 56.0, "", "", ES_NUMBER | ES_CENTER, true);
+    send(code, EM_LIMITTEXT, 6, 0);
+
+    f.label(ID_STATUS, 24.0, 352.0, 392.0, 40.0, "", Text::Small, palette::MUTED);
+    f.button(ID_CANCEL, false, "Close", 214.0, 398.0, 96.0, 36.0, palette::BG);
+    let pair = f.button(ID_OK, true, "Pair", 320.0, 398.0, 100.0, 36.0, palette::BG);
+
+    let hwnd = f.hwnd;
+    let mut d = PairDialog { form: f, combo, host, code, pair, items: Vec::new(), net, busy: false };
     d.set_items(discovered, pending.as_ref());
-    PAIR_HWND.with(|c| c.set(b.parent.0 as isize));
+    PAIR_HWND.with(|c| c.set(hwnd.0 as isize));
     PAIR.with(|p| *p.borrow_mut() = Some(d));
-    show(b.parent, code);
+    show(hwnd, code);
 }
 
 fn with_pair<R>(f: impl FnOnce(&mut PairDialog) -> R) -> Option<R> {
@@ -260,6 +605,10 @@ fn with_pair<R>(f: impl FnOnce(&mut PairDialog) -> R) -> Option<R> {
 }
 
 impl PairDialog {
+    fn status(&mut self, text: &str, color: Rgb) {
+        self.form.set_label(ID_STATUS, text, color);
+    }
+
     fn set_items(&mut self, mut list: Vec<Endpoint>, prefer: Option<&Endpoint>) {
         let selected = prefer.map(Endpoint::key).or_else(|| {
             let i = send(self.combo, CB_GETCURSEL, 0, 0);
@@ -279,8 +628,9 @@ impl PairDialog {
             send(self.combo, CB_SETCURSEL, index, 0);
         }
         self.items = list;
-        if self.items.is_empty() && text_of(self.status).is_empty() {
-            set_text(self.status, "Searching for Macs on this network… (or enter the address)");
+        let empty_status = self.form.labels.iter().any(|l| l.id == ID_STATUS && l.text.is_empty());
+        if self.items.is_empty() && empty_status {
+            self.status("Searching for Macs on this network… (or enter the address)", palette::MUTED);
         }
     }
 
@@ -290,7 +640,7 @@ impl PairDialog {
         }
         let code = text_of(self.code).trim().to_string();
         if !protocol::is_valid_pairing_code(&code) {
-            set_text(self.status, "Enter the 6-digit code shown on your Mac.");
+            self.status("Enter the 6-digit code shown on your Mac.", palette::DANGER);
             return;
         }
         let manual = text_of(self.host);
@@ -298,7 +648,7 @@ impl PairDialog {
             match parse_host_port(&manual) {
                 Some((h, p)) => Endpoint::new(&h, p, Source::Manual),
                 None => {
-                    set_text(self.status, "Invalid address. Use host or host:port, e.g. 192.168.1.42:57820.");
+                    self.status("Invalid address. Use host or host:port, e.g. 192.168.1.42:57820.", palette::DANGER);
                     return;
                 }
             }
@@ -307,14 +657,14 @@ impl PairDialog {
             match (i >= 0).then(|| self.items.get(i as usize)).flatten() {
                 Some(e) => e.clone(),
                 None => {
-                    set_text(self.status, "Choose a Mac or enter its address.");
+                    self.status("Choose a Mac or enter its address.", palette::DANGER);
                     return;
                 }
             }
         };
         self.busy = true;
         enable(self.pair, false);
-        set_text(self.status, &format!("Pairing with {}…", target.label()));
+        self.status(&format!("Pairing with {}…", target.label()), palette::ACCENT);
         let _ = self.net.send(NetCmd::Pair { host: target.host, port: target.port, code });
     }
 }
@@ -334,10 +684,10 @@ pub fn pair_result(ok: bool, message: &str) {
     with_pair(|d| {
         d.busy = false;
         enable(d.pair, true);
-        set_text(d.status, message);
+        d.status(message, if ok { palette::GREEN } else { palette::DANGER });
         if ok {
             unsafe {
-                SetTimer(d.hwnd, CLOSE_TIMER, 1500, None);
+                SetTimer(d.form.hwnd, CLOSE_TIMER, 1500, None);
             }
         }
     });
@@ -345,31 +695,32 @@ pub fn pair_result(ok: bool, message: &str) {
 
 fn close_pair() {
     PAIR_HWND.with(|c| c.set(0));
-    if let Some(d) = PAIR.with(|p| p.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        destroy(d.hwnd, d.font);
-    }
+    drop(PAIR.with(|p| p.try_borrow_mut().ok().and_then(|mut g| g.take())));
 }
 
 // ------------------------------------------------------------------ Settings
 
 struct SettingsDialog {
-    hwnd: HWND,
-    font: HFONT,
+    form: Form,
     store: Arc<Store>,
     monitors: Vec<display::Monitor>,
     monitor: HWND,
-    fullscreen: HWND,
-    fill: HWND,
-    swap: HWND,
-    autostart: HWND,
-    autoupdate: HWND,
     manual: HWND,
-    paired: HWND,
-    paired_ids: Vec<String>,
-    removed: Vec<String>,
+    paired: Vec<(String, String)>,
+    removed: Vec<bool>,
+    codecs: String,
 }
 
-pub fn open_settings(store: Arc<Store>) {
+fn status_color(status: Status) -> Rgb {
+    match status {
+        Status::Streaming => palette::ACCENT,
+        Status::Connected => palette::GREEN,
+        Status::PairingRequired => AMBER,
+        Status::Searching | Status::Connecting => palette::MUTED,
+    }
+}
+
+pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codecs: &str) {
     let existing = SETTINGS_HWND.with(Cell::get);
     if existing != 0 {
         let h = HWND(existing as *mut c_void);
@@ -377,10 +728,24 @@ pub fn open_settings(store: Arc<Store>) {
         return;
     }
     let cfg = store.get();
-    let Some(b) = create_window("DeskBeam Settings", 480, 476) else { return };
+    // ponytail: the window grows with the number of paired Macs; a scroll view if anyone ever pairs a dozen.
+    let rows = cfg.paired_macs.len().clamp(1, 8) as f32;
+    let paired_y = 354.0;
+    let paired_h = 38.0 + rows * 40.0 + 74.0;
+    let footer_y = paired_y + paired_h + 16.0;
+    let Some(mut f) = Form::new("DeskBeam Settings", 720.0, footer_y + 36.0 + 20.0) else { return };
 
-    b.label("Viewer monitor:", 16, 18, 120, 20, 0);
-    let monitor = b.combo(140, 14, 324, ID_MONITOR);
+    // Status card
+    f.card(20.0, 20.0, 680.0, 84.0);
+    f.dot = Some((44.0, 46.0, status_color(status)));
+    f.label(ID_HEADLINE, 60.0, 32.0, 380.0, 28.0, status_text, Text::Heading, palette::TEXT);
+    f.button(ID_PAIR_MAC, false, "Pair Mac", 464.0, 46.0, 100.0, 34.0, palette::CARD);
+    f.button(ID_UPDATES, false, "Check updates", 572.0, 46.0, 112.0, 34.0, palette::CARD);
+
+    // Display card
+    f.card(20.0, 116.0, 334.0, 226.0);
+    f.label(0, 36.0, 130.0, 300.0, 16.0, "DISPLAY", Text::Caption, palette::MUTED);
+    let monitor = f.combo(ID_MONITOR, 36.0, 154.0, 302.0);
     let monitors = display::monitors();
     for (i, m) in monitors.iter().enumerate() {
         add_item(monitor, CB_ADDSTRING, &m.label(i));
@@ -392,50 +757,91 @@ pub fn open_settings(store: Arc<Store>) {
         .or_else(|| monitors.iter().position(|m| m.primary))
         .unwrap_or(0);
     send(monitor, CB_SETCURSEL, selected, 0);
+    f.toggle(ID_FULLSCREEN, "Start fullscreen", "Open the viewer edge to edge", cfg.start_fullscreen, 28.0, 202.0, 318.0);
+    f.toggle(ID_FILL, "Fill screen by default", "Crop instead of black bars (Fit)", cfg.fill_mode, 28.0, 250.0, 318.0);
 
-    let fullscreen = b.check("Start the viewer in fullscreen", 16, 52, 448, ID_FULLSCREEN, cfg.start_fullscreen);
-    let fill = b.check("Fill the screen by default (crop instead of black bars)", 16, 78, 448, ID_FILL, cfg.fill_mode);
-    let swap = b.check("Swap Ctrl ↔ Cmd for remote control (Ctrl+C acts as Cmd+C)", 16, 104, 448, ID_SWAP, cfg.swap_ctrl_cmd);
-    let autostart = b.check("Start DeskBeam with Windows", 16, 130, 448, ID_AUTOSTART, storage::autostart_enabled());
-    let autoupdate = b.check("Check for updates automatically", 16, 156, 448, ID_AUTOUPDATE, cfg.auto_update_check);
+    // Features card
+    f.card(366.0, 116.0, 334.0, 226.0);
+    f.label(0, 382.0, 130.0, 300.0, 16.0, "FEATURES", Text::Caption, palette::MUTED);
+    f.toggle(ID_SWAP, "Swap Ctrl ↔ Cmd", "Ctrl+C acts as Cmd+C on the Mac", cfg.swap_ctrl_cmd, 374.0, 150.0, 318.0);
+    f.toggle(ID_CLIPBOARD, "Sync clipboard", "Share copied text Mac ↔ Windows", cfg.sync_clipboard, 374.0, 194.0, 318.0);
+    f.toggle(ID_AUTOSTART, "Start with Windows", "Wait quietly in the tray", storage::autostart_enabled(), 374.0, 238.0, 318.0);
+    f.toggle(ID_AUTOUPDATE, "Check for updates", "Automatically, from GitHub Releases", cfg.auto_update_check, 374.0, 282.0, 318.0);
 
-    b.label("Manual Mac address (when the Mac is not found automatically):", 16, 192, 448, 20, 0);
-    let manual = b.edit(cfg.manual_host.as_deref().unwrap_or(""), 0, 16, 214, 448, ID_MANUAL);
-    add_item(manual, EM_SETCUEBANNER, "192.168.1.42:57820 or my-mac.tailnet.ts.net");
-
-    b.label("Paired Macs:", 16, 252, 448, 20, 0);
-    let paired = b.add("LISTBOX", "", WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32 | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, WS_EX_CLIENTEDGE, 16, 274, 340, 88, ID_PAIRED);
-    let mut paired_ids = Vec::new();
-    for m in &cfg.paired_macs {
-        let last = m.last_endpoint().map(|(h, p)| format!(" — {}:{p}", deskbeam_core::endpoint::format_host(&h))).unwrap_or_default();
-        add_item(paired, LB_ADDSTRING, &format!("{}{last}", if m.device_name.is_empty() { &m.device_id } else { &m.device_name }));
-        paired_ids.push(m.device_id.clone());
+    // Paired Macs card
+    f.card(20.0, paired_y, 680.0, paired_h);
+    f.label(0, 36.0, paired_y + 14.0, 400.0, 16.0, "PAIRED MACS", Text::Caption, palette::MUTED);
+    let mut paired = Vec::new();
+    for (i, m) in cfg.paired_macs.iter().take(8).enumerate() {
+        let y = paired_y + 38.0 + i as f32 * 40.0;
+        let name = if m.device_name.is_empty() { m.device_id.clone() } else { m.device_name.clone() };
+        let addr = m.last_endpoint().map(|(h, p)| format!("{}:{p}", format_host(&h))).unwrap_or_else(|| "address not known yet".into());
+        f.label(ID_MAC_ROW + i as i32, 36.0, y, 520.0, 20.0, &name, Text::Body, palette::TEXT);
+        f.label(0, 36.0, y + 19.0, 520.0, 18.0, &addr, Text::Small, palette::MUTED);
+        f.button(ID_FORGET + i as i32, false, "Forget", 600.0, y + 2.0, 84.0, 30.0, palette::CARD);
+        paired.push((m.device_id.clone(), name));
     }
-    b.button("Unpair", 366, 274, 98, ID_UNPAIR, false);
+    if paired.is_empty() {
+        f.label(0, 36.0, paired_y + 46.0, 640.0, 20.0, "No Mac paired yet — click Pair Mac above.", Text::Body, palette::MUTED);
+    }
+    let manual_y = paired_y + 38.0 + rows * 40.0 + 6.0;
+    f.label(0, 36.0, manual_y, 640.0, 16.0, "MANUAL MAC ADDRESS (when it isn't found automatically)", Text::Caption, palette::MUTED);
+    let manual = f.field(ID_MANUAL, 36.0, manual_y + 20.0, 648.0, 34.0, cfg.manual_host.as_deref().unwrap_or(""), "192.168.1.42:57820 or my-mac.tailnet.ts.net", 0, false);
 
-    b.label(&format!("DeskBeam v{}", crate::VERSION), 16, 384, 200, 20, 0);
-    b.button("Check for Updates…", 300, 378, 164, ID_UPDATES, false);
-    b.button("Save", 282, 432, 86, ID_OK, true);
-    b.button("Cancel", 378, 432, 86, ID_CANCEL, false);
+    // Footer
+    f.label(0, 24.0, footer_y, 300.0, 36.0, &format!("DeskBeam v{} · MIT", crate::VERSION), Text::Small, palette::MUTED);
+    f.button(ID_CANCEL, false, "Cancel", 492.0, footer_y, 96.0, 36.0, palette::BG);
+    f.button(ID_OK, true, "Save", 596.0, footer_y, 104.0, 36.0, palette::BG);
 
-    let d = SettingsDialog { hwnd: b.parent, font: b.font, store, monitors, monitor, fullscreen, fill, swap, autostart, autoupdate, manual, paired, paired_ids, removed: Vec::new() };
-    SETTINGS_HWND.with(|c| c.set(b.parent.0 as isize));
+    let hwnd = f.hwnd;
+    let removed = vec![false; paired.len()];
+    let d = SettingsDialog { form: f, store, monitors, monitor, manual, paired, removed, codecs: codecs.to_string() };
+    SETTINGS_HWND.with(|c| c.set(hwnd.0 as isize));
     SETTINGS.with(|s| *s.borrow_mut() = Some(d));
-    show(b.parent, monitor);
+    with_settings(|d| d.layout_badges());
+    show(hwnd, monitor);
 }
 
 fn with_settings<R>(f: impl FnOnce(&mut SettingsDialog) -> R) -> Option<R> {
     SETTINGS.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+/// Live connection status for the Settings status card.
+pub fn settings_status(status: Status, text: &str) {
+    with_settings(|d| {
+        d.form.dot = d.form.dot.map(|(x, y, _)| (x, y, status_color(status)));
+        d.form.set_label(ID_HEADLINE, text, palette::TEXT);
+        d.form.invalidate();
+    });
+}
+
 impl SettingsDialog {
-    fn unpair_selected(&mut self) {
-        let i = send(self.paired, LB_GETCURSEL, 0, 0);
-        if i < 0 || i as usize >= self.paired_ids.len() {
-            return;
+    /// Version · codecs · paired-count badges, placed one after another by measured width.
+    fn layout_badges(&mut self) {
+        let n = self.paired.len();
+        let texts = [format!("v{}", crate::VERSION), self.codecs.clone(), format!("{n} paired Mac{}", if n == 1 { "" } else { "s" })];
+        let Some(c) = Canvas::new(1, 1) else { return };
+        let mut x = 60.0;
+        self.form.badges.clear();
+        for t in texts.into_iter().filter(|t| !t.is_empty()) {
+            let w = c.measure(&t, self.form.fonts.small).0 as f32 / self.form.scale + 16.0;
+            self.form.badges.push((x, 66.0, t));
+            x += w + 6.0;
         }
-        self.removed.push(self.paired_ids.remove(i as usize));
-        send(self.paired, LB_DELETESTRING, i as usize, 0);
+    }
+
+    fn toggle_forget(&mut self, i: usize) {
+        let Some(r) = self.removed.get_mut(i) else { return };
+        *r = !*r;
+        let (removed, name) = (*r, self.paired[i].1.clone());
+        let id = ID_MAC_ROW + i as i32;
+        if removed {
+            self.form.set_label(id, &format!("{name} — will be forgotten when you save"), palette::DANGER);
+            self.form.set_ctl_text(ID_FORGET + i as i32, "Undo");
+        } else {
+            self.form.set_label(id, &name, palette::TEXT);
+            self.form.set_ctl_text(ID_FORGET + i as i32, "Forget");
+        }
     }
 
     /// Err(message) when the input is invalid; Ok(()) once saved.
@@ -449,19 +855,22 @@ impl SettingsDialog {
         let before = self.store.get();
         let monitor_changed = device != before.preferred_monitor;
         let manual = (!manual.is_empty()).then_some(manual);
-        let connection_changed = manual != before.manual_host || !self.removed.is_empty();
-        let (fullscreen, fill, swap, autoupdate) = (is_checked(self.fullscreen), is_checked(self.fill), is_checked(self.swap), is_checked(self.autoupdate));
-        let removed = std::mem::take(&mut self.removed);
+        let removed: Vec<String> = self.paired.iter().zip(&self.removed).filter(|(_, r)| **r).map(|((id, _), _)| id.clone()).collect();
+        let connection_changed = manual != before.manual_host || !removed.is_empty();
+        let f = &self.form;
+        let (fullscreen, fill, swap, clip, autoupdate) =
+            (f.is_on(ID_FULLSCREEN), f.is_on(ID_FILL), f.is_on(ID_SWAP), f.is_on(ID_CLIPBOARD), f.is_on(ID_AUTOUPDATE));
         self.store.update(|c| {
             c.preferred_monitor = device;
             c.start_fullscreen = fullscreen;
             c.fill_mode = fill;
             c.swap_ctrl_cmd = swap;
+            c.sync_clipboard = clip;
             c.auto_update_check = autoupdate;
             c.manual_host = manual;
             c.paired_macs.retain(|m| !removed.iter().any(|r| r.eq_ignore_ascii_case(&m.device_id)));
         });
-        storage::set_autostart(is_checked(self.autostart));
+        storage::set_autostart(f.is_on(ID_AUTOSTART));
         ui::post(UiEvent::SettingsSaved { monitor_changed, connection_changed });
         Ok(())
     }
@@ -469,9 +878,7 @@ impl SettingsDialog {
 
 fn close_settings() {
     SETTINGS_HWND.with(|c| c.set(0));
-    if let Some(d) = SETTINGS.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        destroy(d.hwnd, d.font);
-    }
+    drop(SETTINGS.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take())));
 }
 
 // ------------------------------------------------------------------ window procedure (both dialogs)
@@ -480,8 +887,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let is_pair = PAIR_HWND.with(Cell::get) == hwnd.0 as isize;
     let is_settings = SETTINGS_HWND.with(Cell::get) == hwnd.0 as isize;
     match msg {
-        WM_COMMAND if ui::hiword(wparam.0) as u32 == BN_CLICKED => {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            if with_form(hwnd, |f| f.paint()).is_none() {
+                let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = InvalidateRect(hwnd, None, false); // busy: paint again once the handler returns
+            }
+            LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if !with_form(hwnd, |f| f.draw_item(dis)).unwrap_or(false) {
+                let _ = InvalidateRect(dis.hwndItem, None, false);
+            }
+            LRESULT(1)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            SetTextColor(hdc, palette::TEXT.colorref());
+            SetBkColor(hdc, palette::FIELD.colorref());
+            LRESULT(with_form(hwnd, |f| f.field_brush.0 as isize).unwrap_or(0))
+        }
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            SetTextColor(hdc, palette::TEXT.colorref());
+            SetBkColor(hdc, palette::BG.colorref());
+            LRESULT(with_form(hwnd, |f| f.bg_brush.0 as isize).unwrap_or(0))
+        }
+        WM_COMMAND => {
             let id = ui::loword(wparam.0) as i32;
+            let code = ui::hiword(wparam.0) as u32;
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                with_form(hwnd, |f| f.invalidate()); // focus ring of the painted field
+                return LRESULT(0);
+            }
+            if code != BN_CLICKED {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             if is_pair {
                 match id {
                     ID_OK => {
@@ -499,10 +941,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         _ => close_settings(),
                     },
                     ID_CANCEL => close_settings(),
-                    ID_UNPAIR => {
-                        with_settings(SettingsDialog::unpair_selected);
-                    }
                     ID_UPDATES => ui::post(UiEvent::CheckForUpdates { interactive: true }),
+                    ID_PAIR_MAC => ui::post(UiEvent::OpenPairDialog),
+                    ID_FULLSCREEN | ID_FILL | ID_SWAP | ID_CLIPBOARD | ID_AUTOSTART | ID_AUTOUPDATE => {
+                        with_settings(|d| d.form.flip(id));
+                    }
+                    _ if (ID_FORGET..ID_FORGET + 8).contains(&id) => {
+                        with_settings(|d| d.toggle_forget((id - ID_FORGET) as usize));
+                    }
                     _ => {}
                 }
             }
@@ -514,11 +960,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 close_pair();
             }
             LRESULT(0)
-        }
-        WM_CTLCOLORSTATIC => {
-            // Labels / checkboxes on the window background instead of the default dialog gray.
-            SetBkColor(HDC(wparam.0 as *mut c_void), COLORREF(GetSysColor(COLOR_WINDOW)));
-            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
         }
         WM_CLOSE => {
             if is_pair {

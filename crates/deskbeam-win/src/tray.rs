@@ -1,4 +1,5 @@
-//! Notification-area icon (drawn in code, one per connection state), tooltip, balloons and the context menu.
+//! Notification-area icon (the DeskBeam artwork drawn in code with a status dot, one per connection state, at the
+//! exact small-icon size of the current DPI), tooltip, balloons and the context menu.
 
 use deskbeam_core::icon::{self, TrayState};
 use windows::core::HSTRING;
@@ -8,8 +9,8 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
-    ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::ui::WM_TRAY;
@@ -26,16 +27,17 @@ fn copy_wide(dst: &mut [u16], text: &str) {
     dst[w.len()] = 0;
 }
 
-/// 32×32 premultiplied ARGB icon via CreateIconIndirect.
+/// Premultiplied ARGB icon via CreateIconIndirect, rendered at the system small-icon size (16 px at 100 %,
+/// 24 px at 150 %, ...) so the shell never rescales it.
 fn make_icon(state: TrayState) -> HICON {
-    const SIZE: i32 = 32;
-    let pixels = icon::render(state, SIZE as u32);
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    let pixels = icon::render(state, size as u32);
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE, // top-down rows
+                biWidth: size,
+                biHeight: -size, // top-down rows
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -46,8 +48,8 @@ fn make_icon(state: TrayState) -> HICON {
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let Ok(color) = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else { return HICON::default() };
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        let mask_bits = vec![0u8; (SIZE * SIZE / 8) as usize]; // all-zero AND mask: alpha channel decides
-        let mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let mask_bits = vec![0u8; ((size + 15) / 16 * 2 * size) as usize]; // all-zero AND mask (WORD-aligned rows): alpha decides
+        let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
         let info = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&info).unwrap_or_default();
         let _ = DeleteObject(color);

@@ -95,6 +95,12 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      ```json
      { "type": "viewer_closed" }
      ```
+8. **Shared Clipboard Sync (Bidirectional on Control Channel, optional):**
+   - Either peer may send plain UTF-8 text (up to 256 KiB) when its local clipboard text changes and clipboard sync is enabled:
+     ```json
+     { "type": "clipboard", "text": "hello from Mac" }
+     ```
+   - Receivers MUST compare against their last sent/received text to prevent feedback loops.
 
 ## 3. Video + Audio + Input Channel (`role: "video"`)
 

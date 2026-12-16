@@ -85,6 +85,11 @@ pub fn request_keyframe() -> String {
     r#"{"type":"request_keyframe"}"#.to_string()
 }
 
+/// Shared clipboard text (Protocol §2.8, either direction on the control channel).
+pub fn clipboard(text: &str) -> String {
+    json!({ "type": "clipboard", "text": text }).to_string()
+}
+
 /// True for a 6-digit numeric pairing code.
 pub fn is_valid_pairing_code(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
@@ -139,7 +144,7 @@ pub fn input_key(down: bool, code: &str, repeat: bool, m: Modifiers) -> String {
 // ------------------------------------------------------------------ inbound (Mac → Windows)
 
 /// Union of every Mac → Windows message: challenge, auth_ok, auth_required, pair_ok, pair_error, pong,
-/// stream_start, stream_options, stream_stop (control) and video_config / stream_options (video).
+/// stream_start, stream_options, stream_stop, clipboard (control) and video_config / stream_options (video).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Inbound {
@@ -162,6 +167,7 @@ pub struct Inbound {
     pub height: Option<i64>,
     pub audio: Option<bool>,
     pub control: Option<bool>,
+    pub text: Option<String>,
 }
 
 impl Inbound {
@@ -208,6 +214,15 @@ mod tests {
         assert_eq!(v(&display_info(3840, 2160, 2.0)), serde_json::json!({"type":"display_info","width":3840,"height":2160,"devicePixelRatio":2.0}));
         assert_eq!(v(&viewer_closed()), serde_json::json!({"type":"viewer_closed"}));
         assert_eq!(v(&request_keyframe()), serde_json::json!({"type":"request_keyframe"}));
+        assert_eq!(v(&clipboard("a \"b\"\n€")), serde_json::json!({"type":"clipboard","text":"a \"b\"\n€"}));
+    }
+
+    #[test]
+    fn parses_clipboard() {
+        let m = Inbound::parse(r#"{"type":"clipboard","text":"hello from Mac\n✓"}"#).unwrap();
+        assert_eq!(m.kind, "clipboard");
+        assert_eq!(m.text.as_deref(), Some("hello from Mac\n✓"));
+        assert_eq!(Inbound::parse(r#"{"type":"clipboard"}"#).unwrap().text, None);
     }
 
     #[test]

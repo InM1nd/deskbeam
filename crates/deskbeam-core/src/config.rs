@@ -47,6 +47,8 @@ pub struct Config {
     pub swap_ctrl_cmd: bool,
     pub auto_update_check: bool,
     pub muted: bool,
+    /// Shared text clipboard with the Mac (Protocol §2.8).
+    pub sync_clipboard: bool,
 }
 
 impl Default for Config {
@@ -61,6 +63,7 @@ impl Default for Config {
             swap_ctrl_cmd: false,
             auto_update_check: true,
             muted: false,
+            sync_clipboard: true,
         }
     }
 }
@@ -135,13 +138,14 @@ mod tests {
         assert!(c.auto_update_check);
         assert!(!c.fill_mode);
         assert!(!c.muted);
+        assert!(c.sync_clipboard, "missing key defaults to on");
     }
 
     #[test]
     fn round_trips_with_same_keys() {
         let c = Config::from_json(V020);
         let json = c.to_json();
-        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted"] {
+        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard"] {
             assert!(json.contains(&format!("\"{key}\"")), "missing {key}");
         }
         assert_eq!(Config::from_json(&json), c);
@@ -152,9 +156,16 @@ mod tests {
         for j in ["", "nope", "[]", r#"{"clientId":"not-a-uuid"}"#] {
             let c = Config::from_json(j);
             assert!(uuid::Uuid::parse_str(&c.client_id).is_ok());
-            assert!(c.start_fullscreen && c.auto_update_check);
+            assert!(c.start_fullscreen && c.auto_update_check && c.sync_clipboard);
             assert!(c.paired_macs.is_empty());
         }
+    }
+
+    #[test]
+    fn sync_clipboard_can_be_turned_off() {
+        let c = Config::from_json(r#"{"syncClipboard":false}"#);
+        assert!(!c.sync_clipboard);
+        assert!(!Config::from_json(&c.to_json()).sync_clipboard);
     }
 
     #[test]

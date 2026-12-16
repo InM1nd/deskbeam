@@ -166,6 +166,8 @@ pub enum NetCmd {
     ViewerClosed,
     /// Preferred monitor changed: send display_info.
     DisplayInfo,
+    /// Local clipboard text for the Mac (only sent on an authenticated connection).
+    Clipboard(String),
 }
 
 struct PendingPair {
@@ -346,7 +348,7 @@ impl Control {
                 self.needs_pairing.clear();
                 self.prompted.clear();
             }
-            NetCmd::ViewerClosed | NetCmd::DisplayInfo => {}
+            NetCmd::ViewerClosed | NetCmd::DisplayInfo | NetCmd::Clipboard(_) => {}
         }
     }
 
@@ -540,6 +542,11 @@ impl Control {
                     ui::post(UiEvent::StreamOptions { audio: m.audio, control: m.control });
                 }
             }
+            "clipboard" => {
+                if let (true, Some(text)) = (s.authed, m.text) {
+                    ui::post(UiEvent::ClipboardFromMac(text));
+                }
+            }
             "stream_stop" => {
                 if s.streaming {
                     s.streaming = false;
@@ -641,6 +648,12 @@ impl Control {
                     if send(tx, protocol::display_info(mon.width, mon.height, mon.scale())).await.is_err() {
                         return Flow::Exit;
                     }
+                }
+                Flow::Continue
+            }
+            NetCmd::Clipboard(text) => {
+                if s.authed && send(tx, protocol::clipboard(&text)).await.is_err() {
+                    return Flow::Exit;
                 }
                 Flow::Continue
             }

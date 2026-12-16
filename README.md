@@ -1,120 +1,105 @@
 # DeskBeam
 
-**DeskBeam** — лёгкий приёмник для Windows, который в один клик показывает экран Mac на ПК по локальной сети (или через Tailscale) с минимальной задержкой. Отправитель на Mac — Cyclop (или любой отправитель, реализующий [DeskBeam Wire Protocol](PROTOCOL.md) (v2.1), совместимый с v1).
+**DeskBeam** is an ultra-lightweight native Windows receiver for 1-click, low-latency Mac → Windows screen sharing over LAN or Tailscale. Built to pair seamlessly with [Cyclop](https://github.com/InM1nd/cyclop_enchanced) on macOS (or any sender implementing [DeskBeam Wire Protocol](PROTOCOL.md) v2.1+).
 
-- Один `.exe` на несколько мегабайт, ничего устанавливать не нужно: ни .NET, ни WebView2. Чистый Rust + Win32 + Direct3D 11 + Media Foundation + WASAPI.
-- Аппаратное декодирование **HEVC (H.265)** и **H.264** на видеокарте, преобразование NV12 → экран и масштабирование тоже на GPU, кадр выводится сразу после декодирования.
-- Настоящий полноэкранный режим от края до края на любом мониторе и при любом масштабе (100–200 %), 2K / 4K / ultrawide.
-- Режимы **Зеркало** и **Второй экран**, звук Mac (~30 мс буфер), управление Mac мышью и клавиатурой с ПК.
-- Живёт в трее, сам находит Mac через Bonjour и сам обновляется с GitHub.
+- **Single ~5 MB `.exe` in pure Rust** — zero .NET, zero WebView2, zero runtime installs. Native Win32 + Direct3D 11 + Media Foundation + WASAPI.
+- **Hardware GPU decoding (HEVC / H.265 & H.264)** — NV12 → BGRA conversion and BT.709 color-accurate scaling directly on the GPU via `ID3D11VideoProcessor` into a low-latency waitable flip-model swap chain (`MaximumFrameLatency(1)`).
+- **Edge-to-edge fullscreen** on any monitor and DPI scale (100–200%), 2K / 4K / ultrawide.
+- **Mirror (with 16:9 Match PC) & Extend (virtual second display)**, low-latency **Mac system audio** (WASAPI ~30 ms buffer), **remote mouse & keyboard control**, and **bidirectional clipboard sync**.
+- **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
+- **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
+- **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
 
 ---
 
-## Установка
+## Installation
 
-1. Скачайте `DeskBeam-win-x64.exe` со страницы [Releases](https://github.com/InM1nd/deskbeam/releases/latest).
-2. Положите файл в удобную папку (например `%LOCALAPPDATA%\Programs\DeskBeam\`) и запустите.
-3. При первом запуске Windows SmartScreen может предупредить о неизвестном издателе: **Подробнее → Выполнить в любом случае**.
-4. Значок DeskBeam появится в трее (возле часов). Серый значок значит «нет подключения», зелёный — «подключено», голубой — «идёт трансляция».
+1. Download `DeskBeam-win-x64.exe` from [Releases](https://github.com/InM1nd/deskbeam/releases/latest).
+2. Place it anywhere you like (e.g., `%LOCALAPPDATA%\Programs\DeskBeam\`) and run it.
+3. On first launch, if Windows SmartScreen warns about an unknown publisher, click **More info → Run anyway**.
+4. The DeskBeam icon appears in your system tray. Its corner dot shows connection state: **gray** (disconnected), **green** (connected & ready), **cyan** (streaming).
 
-Требования: Windows 10 (1903+) или Windows 11 x64. Для HEVC нужно расширение **HEVC Video Extensions** из Microsoft Store (на многих ПК оно уже стоит). Если его нет, DeskBeam сам сообщает Mac, что умеет только H.264, и всё работает через H.264.
+**Requirements:** Windows 10 (1903+) or Windows 11 x64. For HEVC (H.265) decoding, Windows **HEVC Video Extensions** must be installed (already present on most PCs); if unavailable, DeskBeam automatically negotiates H.264.
 
-Обновление с DeskBeam 0.2.x происходит автоматически: сопряжения и настройки (`%LOCALAPPDATA%\DeskBeam\config.json`) сохраняются.
+Upgrading from older versions is automatic via **Check for Updates…** in the tray — existing pairings and settings (`%LOCALAPPDATA%\DeskBeam\config.json`) are preserved.
 
-## Сопряжение с Cyclop (Mac)
+---
 
-1. На Mac откройте в Cyclop раздел DeskBeam и начните сопряжение. Появится 6-значный код (действует 5 минут).
-2. На Windows окно **Pair with Mac** откроется само при первом запуске. Позже его можно открыть из меню трея: **Pair with Mac…**
-3. Выберите найденный Mac в списке **или** введите адрес вручную: `192.168.1.42:57820` либо имя в Tailscale (`my-mac.tailnet-xxxx.ts.net`).
-4. Введите код и нажмите **Pair**. Готово: при следующих запусках DeskBeam подключается сам.
+## Pairing with Cyclop (Mac)
 
-Секрет сопряжения хранится в `%LOCALAPPDATA%\DeskBeam\config.json`, зашифрованный через Windows DPAPI (расшифровать его может только ваша учётная запись на этом ПК). В настройках можно удалить сопряжение (**Unpair**).
+1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair PC**. A 6-digit pairing code appears (valid for 5 minutes).
+2. On Windows, the **Pair with Mac** dialog opens automatically on first run (or via tray menu → **Pair with Mac…**).
+3. Select the discovered Mac — or enter its address manually (`192.168.1.42:57820` or a Tailscale MagicDNS hostname).
+4. Enter the 6-digit code and click **Pair**. DeskBeam will reconnect automatically from now on.
 
-## Использование
+Pairing secrets are encrypted with Windows DPAPI (`CurrentUser`) in `%LOCALAPPDATA%\DeskBeam\config.json`.
 
-1. На Mac нажмите **кнопку монитора в шапке чёлки** Cyclop и откройте вкладку **«Экран»**.
-2. Выберите режим:
-   - **Зеркало** — ПК показывает экран Mac как есть.
-   - **Второй экран** — Mac получает дополнительный виртуальный дисплей с разрешением монитора ПК (например 2560×1440): картинка 1:1, от края до края, без полос.
-3. При желании включите **звук** (системный звук Mac играет на ПК) и **управление** (мышь и клавиатура ПК управляют Mac).
-4. Запустите трансляцию: окно просмотра на Windows откроется само, на весь экран выбранного монитора.
+---
 
-| Клавиша / действие | Что делает |
+## Usage & Shortcuts
+
+Start sharing with 1 click from the **display icon in Cyclop's notch header** or the **DeskBeam** tab. The viewer opens automatically on your selected Windows monitor.
+
+| Shortcut / Action | Behavior |
 |---|---|
-| `F11` | Полноэкранный режим ↔ обычное окно (двойной клик — то же, когда управление выключено) |
-| `Ctrl+Alt+C` | Включить / выключить управление Mac (если оно разрешено в Cyclop) |
-| `Ctrl+Alt+F` | **Fit** (весь экран Mac, возможны чёрные полосы) ↔ **Fill** (без полос, края обрезаются) |
-| `Ctrl+Alt+M` | Выключить / включить звук Mac на ПК |
-| `Ctrl+Alt+Q` | Закрыть просмотр (работает всегда, в том числе при включённом управлении) |
-| `Esc` | Управление выключено: закрыть просмотр. Управление включено: `Esc` уходит на Mac |
-| `Alt+F4` / ✕ окна | Закрыть просмотр (Mac получает уведомление и останавливает трансляцию) |
+| `F11` | Toggle borderless fullscreen ↔ resizable window (double-click does the same when Control is off) |
+| `Ctrl+Alt+C` | Toggle remote mouse & keyboard Control (when enabled on Mac) |
+| `Ctrl+Alt+F` | Toggle **Fit** (whole Mac screen) ↔ **Fill** (edge-to-edge crop) |
+| `Ctrl+Alt+M` | Mute / unmute Mac audio on Windows |
+| `Ctrl+Alt+H` | Show / hide the floating HUD bar |
+| `Ctrl+Alt+Q` | Close viewer (always works, even when Control is ON) |
+| `Esc` | Control OFF: close viewer. Control ON: forwarded to Mac |
+| `Alt+F4` / `✕` | Close viewer and stop sharing on Mac |
 
-В оконном режиме заголовок окна показывает имя Mac, разрешение, FPS, кодек (и декодирует ли GPU), режим, Fit/Fill, звук и состояние управления. В полноэкранном режиме переключения горячими клавишами подтверждаются коротким уведомлением из трея.
+### Floating HUD
+Move the cursor to the top edge of the viewer (or press `Ctrl+Alt+H`) to show the compact dark HUD pill:
+`2560×1440 · 60 fps · HEVC · 4.2 ms · 38 Mb/s` plus **Fit/Fill**, **Sound**, **Control**, **Window/Full**, and **✕**.
+While controlling the Mac, the HUD waits ~350 ms at the very top edge so it never gets in the way of the Mac menu bar, and hides automatically after 2.5 s.
 
-Управление: при включённом управлении все клавиши (`Esc`, `Tab`, `Backspace`, стрелки, буквы, модификаторы) и мышь (клики, правая и средняя кнопки, колесо, горизонтальная прокрутка) уходят на Mac. Клавиши передаются по физическому положению (как `KeyboardEvent.code`), поэтому раскладка определяется на Mac. Локально остаются только `F11`, `Ctrl+Alt+C/F/M/Q` и `Alt+F4`. `AltGr` никогда не срабатывает как `Ctrl+Alt`. Клавиша `Win` открывает меню «Пуск» Windows, это перехватить нельзя. В **Settings…** есть флажок **Swap Ctrl ↔ Cmd**: с ним `Ctrl+C` / `Ctrl+V` на ПК работают как `Cmd+C` / `Cmd+V` на Mac.
-
-Пока окно просмотра открыто, ПК не уходит в сон и не гасит экран.
-
-**Settings…** (в меню трея):
-- **Viewer monitor**: монитор, на котором открывается просмотр. Его реальное разрешение в физических пикселях (например 2560×1440 даже при масштабе 150 %) передаётся на Mac сразу после сохранения; по нему Cyclop создаёт **Второй экран**.
-- **Start the viewer in fullscreen**, **Fill the screen by default**, **Swap Ctrl ↔ Cmd**.
-- **Start DeskBeam with Windows**: автозапуск (`HKCU\…\Run`).
-- **Check for updates automatically**.
-- **Manual Mac address**: адрес Mac вручную, если Bonjour не работает.
-- **Paired Macs**: список сопряжённых Mac, кнопка **Unpair**.
-- Версия DeskBeam и кнопка **Check for Updates…**
-
-## Совет: сеть «Частная» и брандмауэр
-
-Все соединения идут **от Windows к Mac**. Поиск Mac через Bonjour (mDNS) в сети с профилем **«Общедоступная»** часто заблокирован; при первом запуске Windows может спросить, разрешить ли DeskBeam доступ к сети (разрешите для частных сетей). Если Mac не находится:
-
-1. **Параметры → Сеть и Интернет → Wi-Fi (или Ethernet) → ваша сеть → Тип профиля сети → Частная сеть.**
-2. Либо просто введите адрес Mac вручную (IP и порт показаны в Cyclop). Так же это работает в публичном Wi-Fi и через **Tailscale**: укажите Tailscale-IP `100.x.y.z:57820` или MagicDNS-имя Mac.
-
-На Mac проверьте, что брандмауэр macOS разрешает входящие подключения для Cyclop.
-
-## Автообновление
-
-DeskBeam сам проверяет [GitHub Releases](https://github.com/InM1nd/deskbeam/releases) через 15 секунд после запуска и показывает уведомление, когда выходит новая версия. Обновить можно и вручную: **Check for Updates…** в меню трея.
-
-Как устроено обновление: новый `DeskBeam-win-x64.exe` скачивается во `%TEMP%`, его SHA-256 сверяется с `SHA256SUMS.txt` из того же релиза (при несовпадении обновление отменяется). Затем DeskBeam закрывается, файл заменяется (при ошибке возвращается старая версия) и программа перезапускается.
-
-Диагностика: `%LOCALAPPDATA%\DeskBeam\deskbeam.log` (выбранный декодер, ошибки видео/звука).
+### Remote Control & Clipboard
+- **Remote Control:** forwards mouse movement (coalesced to ~120 Hz), clicks, drags, vertical/horizontal scroll, and physical key codes (`KeyboardEvent.code`) to the Mac. Enable **Swap Ctrl ↔ Cmd** in Settings to use `Ctrl+C` / `Ctrl+V` as `Cmd+C` / `Cmd+V`.
+- **Shared Clipboard:** copies plain text (up to 256 KiB, LF ⇄ CRLF normalized, echo-guarded) automatically between Mac and Windows while connected. Toggleable via **Sync clipboard** in Settings.
 
 ---
 
-## English overview
+## Network & Firewall Note
 
-DeskBeam is a tiny native Windows tray receiver for one-click, low-latency Mac → PC screen sharing over LAN or Tailscale: mirror or extended (virtual second) display, Mac system audio, and remote mouse & keyboard control. It is a single self-contained `DeskBeam-win-x64.exe` written in Rust (no .NET, no WebView2), and it needs no installation.
+All connections are initiated **from Windows → Mac** (no inbound Windows Firewall rules required).
+If automatic Bonjour discovery is blocked by Windows:
+1. Open **Settings → Network & Internet → Wi-Fi / Ethernet → Network profile type → Private**.
+2. Or enter your Mac's `IP:port` (shown in Cyclop) or Tailscale address in **Manual Mac address**.
 
-- **Discovery**: mDNS `_deskbeam._tcp.local.` (`mdns-sd`, pure Rust; TXT `v=1`, IPv4 preferred), plus a manual `host:port` and the last known address, so it also works where mDNS is blocked.
-- **Control channel**: outgoing WebSocket (`tokio-tungstenite`, `TCP_NODELAY`) to the Mac, HMAC-SHA256 challenge auth after one-time 6-digit pairing, secret protected with DPAPI (same format as 0.x). Ping every 5 s, 15 s pong timeout, reconnect backoff 1 s → 2 s → 5 s.
-- **Display & codecs**: `hello` / `display_info` report the viewer monitor's true physical resolution (`EnumDisplaySettingsW`, PerMonitorV2 DPI awareness). `codecs` is `["hevc","h264"]` only when an HEVC decoder MFT is installed and accepts a stream at startup, otherwise `["h264"]`.
-- **Video**: Media Foundation decoder MFT (synchronous Microsoft H.264 / HEVC decoders, DXVA on the GPU through `IMFDXGIDeviceManager`, `CODECAPI_AVLowLatencyMode`), software-MFT fallback with a CPU upload path for GPU-less machines / VMs. `ID3D11VideoProcessor` converts NV12 → BGRA with hardware scaling straight into a flip-model swap chain (`FLIP_DISCARD`, 2 buffers, tearing allowed when supported, frame latency 1). Fit / Fill via source/destination rectangles. A backlog of more than 8 frames skips to the newest keyframe (or requests one), so latency never accumulates.
-- **Audio**: event-driven shared-mode WASAPI (48 kHz stereo Int16, auto-convert to the mix format) fed from a jitter buffer: 30 ms cushion, trimmed past 100 ms, silence on underrun. Instant mute.
-- **Remote control**: native `WM_MOUSE*` / `WM_KEY*` handling. Scan code + extended flag → W3C `KeyboardEvent.code`, coordinates normalized to the displayed picture (Fit bars / Fill crop aware), held keys/buttons released when control turns off, focus is lost or the viewer closes. Optional Ctrl ↔ Cmd swap.
-- **Updates**: GitHub Releases `latest` (`reqwest` + rustls, no OpenSSL), SHA-256 checked against `SHA256SUMS.txt`, swap script with rollback, relaunch.
+---
 
-Protocol: see [PROTOCOL.md](PROTOCOL.md).
+## Auto-Updates & Diagnostics
 
-### Layout
+DeskBeam checks [GitHub Releases](https://github.com/InM1nd/deskbeam/releases) 15 seconds after startup (and manually via **Check for Updates…**), verifies the downloaded `.exe` against `SHA256SUMS.txt`, swaps the binary with rollback protection, and relaunches.
+
+Runtime logs (selected GPU/CPU decoder, video/audio diagnostics): `%LOCALAPPDATA%\DeskBeam\deskbeam.log`.
+
+---
+
+## Architecture & Building
 
 ```
-crates/deskbeam-core   cross-platform: protocol, frames, auth, version, SHA256SUMS, keymap, layout,
-                       config, audio jitter buffer, tray icon artwork (unit-tested on any OS)
-crates/deskbeam-win    DeskBeam.exe: app/tray, dialogs, network, video (D3D11 + MF), audio (WASAPI),
-                       viewer, storage (config/DPAPI/autostart), updater
+crates/deskbeam-core   Cross-platform library: protocol v2.1+, binary frames, HMAC auth, semver,
+                       SHA256SUMS parser, scan-code keymap, Fit/Fill layout, config, clipboard,
+                       audio jitter buffer, programmatic icon artwork (unit-tested on any OS)
+crates/deskbeam-win    Windows binary (DeskBeam.exe): Win32 tray, dark Fluent dialogs, layered HUD,
+                       clipboard listener, mDNS/WebSocket network, D3D11 + Media Foundation GPU
+                       decoder, WASAPI audio, viewer window, DPAPI storage, GitHub updater
 ```
-
-### Build
 
 ```powershell
 cargo test --workspace
 cargo build --release --bin DeskBeam      # → target/release/DeskBeam.exe
 ```
 
-`deskbeam-core` tests run on any OS (`cargo test -p deskbeam-core`). The Windows binary builds on `x86_64-pc-windows-msvc`; on other platforms `deskbeam-win` compiles to a stub.
+To regenerate the embedded multi-resolution icon (`crates/deskbeam-win/assets/DeskBeam.ico`) after editing `deskbeam_core::icon`:
+
+```sh
+cargo run -p deskbeam-core --example gen_ico -- crates/deskbeam-win/assets/DeskBeam.ico
+```
 
 ### Releasing
-
-Bump `version` in `[workspace.package]` of `Cargo.toml`, then push a tag `vX.Y.Z` with the same version (or run the **Release** workflow manually). The workflow refuses a tag that differs from `Cargo.toml`, tests, builds `DeskBeam-win-x64.exe`, writes `SHA256SUMS.txt` and creates the GitHub Release.
+Bump `version` in `[workspace.package]` of `Cargo.toml` and push a matching `vX.Y.Z` tag (or run the **Release** workflow manually). GitHub Actions tests, builds `DeskBeam-win-x64.exe`, generates `SHA256SUMS.txt`, and publishes the GitHub Release.

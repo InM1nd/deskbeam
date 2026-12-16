@@ -6,11 +6,17 @@ mod app;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod dialogs;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod hud;
+#[cfg(windows)]
 mod network;
+#[cfg(windows)]
+mod paint;
 #[cfg(windows)]
 mod storage;
 #[cfg(windows)]
