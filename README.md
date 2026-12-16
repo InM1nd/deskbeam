@@ -1,11 +1,13 @@
 # DeskBeam
 
-**DeskBeam** is an ultra-lightweight native Windows receiver for 1-click, low-latency Mac → Windows screen sharing over LAN or Tailscale. Built to pair seamlessly with [Cyclop](https://github.com/InM1nd/cyclop_enchanced) on macOS (or any sender implementing [DeskBeam Wire Protocol](PROTOCOL.md) v2.1+).
+**DeskBeam** is an ultra-lightweight native Windows receiver for 1-click, low-latency Mac → Windows screen sharing over LAN or Tailscale. Built to pair seamlessly with [Cyclop](https://github.com/InM1nd/cyclop_enchanced) on macOS (or any sender implementing [DeskBeam Wire Protocol](PROTOCOL.md) v2.1+; v2.3 adds cursor shapes, frame acks and HEVC 10-bit).
 
 - **Single ~5 MB `.exe` in pure Rust** — zero .NET, zero WebView2, zero runtime installs. Native Win32 + Direct3D 11 + Media Foundation + WASAPI.
-- **Hardware GPU decoding (HEVC / H.265 & H.264)** — NV12 → BGRA conversion and BT.709 color-accurate scaling directly on the GPU via `ID3D11VideoProcessor` into a low-latency waitable flip-model swap chain (`MaximumFrameLatency(1)`).
+- **Hardware GPU decoding (HEVC 10-bit, HEVC / H.265 & H.264)** — HEVC Main 10 (`P010`) is advertised only when the GPU decodes and processes `P010`, otherwise 8-bit HEVC / H.264 as before. NV12 / P010 → BGRA conversion and BT.709 color-accurate scaling directly on the GPU via `ID3D11VideoProcessor` into a low-latency waitable flip-model swap chain (`MaximumFrameLatency(1)`).
 - **Edge-to-edge fullscreen** on any monitor and DPI scale (100–200%), 2K / 4K / ultrawide.
 - **Mirror (with 16:9 Match PC) & Extend (virtual second display)**, low-latency **Mac system audio** (WASAPI ~55 ms jitter buffer with click-free underrun recovery, MMCSS "Pro Audio" on a dedicated audio socket), **remote mouse & keyboard control**, and **bidirectional clipboard sync**.
+- **Cursor Shape Sync** — while controlling the Mac, the zero-latency local Windows cursor takes the Mac's exact cursor shape (I-beam, hand, resize arrows…), cached by hash.
+- **LTR recovery** — DeskBeam acknowledges decoded frames (~every 150 ms), so after a network drop the Mac can refresh from a Long-Term Reference frame instead of sending a full keyframe.
 - **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
 - **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
 - **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
@@ -53,7 +55,7 @@ Start sharing with 1 click from the **display icon in Cyclop's notch header** or
 
 ### Floating HUD
 Move the cursor to the top edge of the viewer (or press `Ctrl+Alt+H`) to show the compact dark HUD pill:
-`2560×1440 · 60 fps · HEVC · 4.2 ms · 38 Mb/s` plus **Fit/Fill**, **Sound**, **Control**, **Window/Full**, and **✕**.
+`2560×1440 · 60 fps · HEVC10 · 4.2 ms · 38 Mb/s` plus **Fit/Fill**, **Sound**, **Control**, **Window/Full**, and **✕**.
 While controlling the Mac, the HUD waits ~350 ms at the very top edge so it never gets in the way of the Mac menu bar, and hides automatically after 2.5 s.
 
 ### Remote Control & Clipboard

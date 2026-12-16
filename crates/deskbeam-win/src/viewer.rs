@@ -1,9 +1,11 @@
 //! The viewer window: borderless fullscreen (or a normal window) on the chosen monitor, showing the
 //! Direct3D swap chain, plus direct Win32 mouse / keyboard capture for remote control of the Mac and the
 //! floating HUD (see `hud.rs`). Hotkeys, HUD buttons and the tray menu all go through the same toggles.
+//! With control ON the local hardware cursor takes the Mac's cursor shape (Protocol §5.1).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::mpsc::Sender;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -12,11 +14,14 @@ use std::time::Instant;
 
 use deskbeam_core::keymap;
 use deskbeam_core::layout::{self, Layout};
-use deskbeam_core::protocol::{self, Codec, Modifiers};
+use deskbeam_core::protocol::{self, Codec, CursorImage, Modifiers};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,6 +40,108 @@ use crate::video::{self, DecoderMsg, Stats};
 
 const CLASS: windows::core::PCWSTR = w!("DeskBeamViewer");
 const TITLE_TIMER: usize = 1;
+/// Cached Mac cursor shapes per viewer.
+const MAX_CURSORS: usize = 64;
+
+fn arrow() -> HCURSOR {
+    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() }
+}
+
+/// Builds a Win32 cursor: premultiplied BGRA32 top-down DIB section as the color bitmap + monochrome AND mask.
+fn create_cursor(img: &CursorImage) -> Option<HICON> {
+    let (w, h) = (img.width as i32, img.height as i32);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down rows, as sent
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
+        let mask_bits = img.and_mask();
+        let mask = CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr() as *const c_void));
+        let icon = if bits.is_null() || mask.is_invalid() {
+            None
+        } else {
+            let bgra = img.premultiplied_bgra();
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+            let info = ICONINFO { fIcon: BOOL(0), xHotspot: img.hot_x, yHotspot: img.hot_y, hbmMask: mask, hbmColor: color };
+            CreateIconIndirect(&info).ok()
+        };
+        // CreateIconIndirect copied both bitmaps.
+        let _ = DeleteObject(color);
+        if !mask.is_invalid() {
+            let _ = DeleteObject(mask);
+        }
+        icon
+    }
+}
+
+/// Mac cursor shapes by hash (Protocol §5.1). Every HICON is destroyed on eviction or with the viewer.
+#[derive(Default)]
+struct RemoteCursors {
+    icons: HashMap<String, HICON>,
+    /// Last selected shape; None until the Mac sends one (the arrow stands in).
+    active: Option<HICON>,
+    hidden: bool,
+}
+
+impl RemoteCursors {
+    fn insert(&mut self, hash: String, icon: HICON) {
+        if self.icons.len() >= MAX_CURSORS {
+            // ponytail: evicts an arbitrary inactive shape; an LRU if real sessions ever cycle through 64+ shapes.
+            if let Some(old) = self.icons.keys().find(|k| self.active != self.icons.get(*k).copied()).cloned() {
+                if let Some(i) = self.icons.remove(&old) {
+                    unsafe {
+                        let _ = DestroyIcon(i);
+                    }
+                }
+            }
+        }
+        self.icons.insert(hash, icon);
+    }
+
+    /// What the pointer should look like over the picture while control is ON.
+    fn cursor(&self) -> HCURSOR {
+        match (self.hidden, self.active) {
+            (true, _) => HCURSOR::default(),
+            (false, Some(icon)) => HCURSOR(icon.0),
+            (false, None) => arrow(),
+        }
+    }
+}
+
+impl Drop for RemoteCursors {
+    fn drop(&mut self) {
+        unsafe {
+            if self.active.is_some() {
+                SetCursor(arrow()); // never destroy the cursor that is on screen
+            }
+            for icon in self.icons.drain().map(|(_, i)| i) {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
+}
+
+/// The pointer is over this window's client area (not over the HUD or another window).
+fn pointer_in_client(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() || WindowFromPoint(pt) != hwnd || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+    }
+    let rc = client_rect(hwnd);
+    pt.x >= rc.left && pt.y >= rc.top && pt.x < rc.right && pt.y < rc.bottom
+}
 
 struct Viewer {
     hwnd: HWND,
@@ -60,6 +167,7 @@ struct Viewer {
     buttons_held: u8,
     last_pos: (f64, f64),
     last_mouse: Instant,
+    cursors: RemoteCursors,
 }
 
 thread_local! {
@@ -184,6 +292,7 @@ pub fn open(info: StreamInfo, rt: &tokio::runtime::Handle, store: &Arc<Store>, m
         buttons_held: 0,
         last_pos: (0.5, 0.5),
         last_mouse: Instant::now(),
+        cursors: RemoteCursors::default(),
         info,
     };
     VIEWER.with(|v| *v.borrow_mut() = Some(viewer));
@@ -269,6 +378,11 @@ pub fn on_video_config(codec: Codec, width: u32, height: u32) {
     });
 }
 
+/// Protocol §5.1 cursor message (image already validated by the network task).
+pub fn on_cursor(visible: bool, hash: Option<String>, image: Option<CursorImage>) {
+    with(|v| v.on_cursor(visible, hash, image));
+}
+
 /// Tray menu Fit / Fill toggle.
 pub fn toggle_fill() -> bool {
     with(|v| {
@@ -309,7 +423,7 @@ impl Viewer {
         let mut line = format!(
             "{w}×{h} · {} fps · {} · {:.1} ms · {:.0} Mb/s · +{:.0} ms net",
             st.fps.load(Ordering::Relaxed),
-            if self.codec == Codec::Hevc { "HEVC" } else { "H.264" },
+            self.codec.label(),
             st.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
             st.kbps.load(Ordering::Relaxed) as f64 / 1000.0,
             st.queue_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -343,7 +457,7 @@ impl Viewer {
         let title = format!(
             "DeskBeam — {} · {w}×{h} · {fps} fps · {} {gpu} · {mode} · {} · {sound} · {control}",
             self.info.mac_name,
-            self.codec.as_str().to_uppercase(),
+            self.codec.label(),
             if self.fill { "Fill" } else { "Fit" },
         );
         unsafe {
@@ -380,6 +494,34 @@ impl Viewer {
             self.release_all();
         }
         self.control_on = on;
+        self.last_mouse = Instant::now();
+        self.apply_cursor();
+    }
+
+    /// Shows the right pointer right away when it is over the picture (otherwise WM_SETCURSOR does it).
+    fn apply_cursor(&self) {
+        if pointer_in_client(self.hwnd) {
+            unsafe {
+                SetCursor(if self.control_on { self.cursors.cursor() } else { arrow() });
+            }
+        }
+    }
+
+    fn on_cursor(&mut self, visible: bool, hash: Option<String>, image: Option<CursorImage>) {
+        self.cursors.hidden = !visible;
+        if let (true, Some(hash)) = (visible, hash) {
+            // A hash is a content hash: a bitmap re-sent after a video reconnect is the shape already cached.
+            let icon = match self.cursors.icons.get(&hash) {
+                Some(icon) => Some(*icon),
+                None => image.as_ref().and_then(create_cursor).inspect(|icon| self.cursors.insert(hash, *icon)),
+            };
+            if icon.is_some() {
+                self.cursors.active = icon; // unknown hash without a bitmap: keep the current shape
+            }
+        }
+        if self.control_on {
+            self.apply_cursor();
+        }
     }
 
     fn toggle_mute(&mut self) {
@@ -640,8 +782,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => with(|v| v.on_mouse(msg, wparam, lparam)).unwrap_or(Action::Default),
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                with(|v| v.last_mouse = Instant::now());
-                SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                // Control ON: the Mac's cursor shape (Protocol §5.1); OFF: the arrow (auto-hidden by WM_TIMER).
+                let remote = with(|v| {
+                    v.last_mouse = Instant::now();
+                    v.control_on.then(|| v.cursors.cursor())
+                })
+                .flatten();
+                SetCursor(remote.unwrap_or_else(arrow));
                 return LRESULT(1);
             }
             Action::Default
@@ -652,12 +799,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Control OFF: hide the pointer after 2 s without mouse movement (it is in the Mac picture anyway).
                 // Control ON: the Mac hides its own cursor in the stream, so this hardware cursor is the only,
                 // zero-latency one: never hide it.
-                if !v.control_on && v.last_mouse.elapsed().as_secs() >= 2 {
-                    let mut pt = POINT::default();
-                    let rc = client_rect(v.hwnd);
-                    if GetCursorPos(&mut pt).is_ok() && windows::Win32::Graphics::Gdi::ScreenToClient(v.hwnd, &mut pt).as_bool() && pt.x >= rc.left && pt.y >= rc.top && pt.x < rc.right && pt.y < rc.bottom {
-                        SetCursor(None);
-                    }
+                if !v.control_on && v.last_mouse.elapsed().as_secs() >= 2 && pointer_in_client(v.hwnd) {
+                    SetCursor(None);
                 }
             });
             Action::Handled

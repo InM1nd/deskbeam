@@ -86,7 +86,7 @@ pub fn run() {
     let store = Store::load();
     storage::refresh_autostart();
     let codecs = video::probe_codecs();
-    let codecs_label = codecs.iter().map(|c| if *c == deskbeam_core::protocol::Codec::Hevc { "HEVC" } else { "H.264" }).collect::<Vec<_>>().join(" · ");
+    let codecs_label = codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" · ");
     clipboard::listen(hwnd);
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(rt) => rt,
@@ -240,6 +240,7 @@ impl App {
             UiEvent::StreamStopped => viewer::close(false),
             UiEvent::StreamOptions { audio, control } => viewer::apply_options(audio, control),
             UiEvent::VideoConfig { codec, width, height } => viewer::on_video_config(codec, width, height),
+            UiEvent::Cursor { visible, hash, image } => viewer::on_cursor(visible, hash, image),
             UiEvent::ViewerClosed => {
                 let _ = self.net.send(NetCmd::ViewerClosed);
             }

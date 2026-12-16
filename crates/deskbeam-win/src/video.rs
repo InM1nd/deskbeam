@@ -1,8 +1,11 @@
 //! Hardware video pipeline on one dedicated thread:
 //! Annex B access unit → Media Foundation decoder MFT (DXVA on the GPU via `IMFDXGIDeviceManager`)
-//! → NV12 D3D11 texture → `ID3D11VideoProcessor` (BT.709 limited NV12 → full-range BGRA, high-quality
-//! scaling, Fit/Fill) → flip-model swap chain back buffer → `Present`. No pixel ever touches the CPU on the
-//! hardware path.
+//! → NV12 (8-bit) or P010 (HEVC Main 10) D3D11 texture → `ID3D11VideoProcessor` (BT.709 limited YCbCr →
+//! full-range BGRA, high-quality scaling to the true output size, Fit/Fill) → flip-model swap chain back buffer →
+//! `Present`. No pixel ever touches the CPU on the hardware path.
+//!
+//! Every ~150 ms (or 10 decoded frames) the last decoded frame `seq` is acknowledged to the Mac (`frame_ack`,
+//! Protocol §5.2), which lets it recover from drops with a Long-Term Reference instead of a full keyframe.
 //!
 //! Latency / smoothness: a frame-latency waitable swap chain with a maximum latency of 1 (DWM never queues
 //! frames behind), tearing-allowed presents where supported, and no per-frame COM allocations: video
@@ -44,7 +47,7 @@ use crate::storage::log;
 pub enum DecoderMsg {
     Config { codec: Codec, width: u32, height: u32, fps: f64 },
     /// Whole binary message (13-byte header + Annex B access unit). `arrival_us`: local monotonic receive time.
-    Frame { key: bool, ts_us: u64, arrival_us: u64, data: Vec<u8> },
+    Frame { key: bool, ts_us: u64, seq: u32, arrival_us: u64, data: Vec<u8> },
     /// The viewer window was resized.
     Resize,
     SetFill(bool),
@@ -77,19 +80,50 @@ const MAX_BACKLOG_NO_KEY: usize = 30;
 const QUEUE_WINDOW_US: u64 = 10_000_000;
 /// Queueing delays at least this large are written to deskbeam.log (at most once per second).
 const QUEUE_LOG_US: u32 = 50_000;
+/// frame_ack cadence (Protocol §5.2): whichever comes first, and only when the decoded seq moved.
+const ACK_INTERVAL: Duration = Duration::from_millis(150);
+const ACK_FRAMES: u32 = 10;
 
-pub fn spawn(hwnd: HWND, fill: bool, keyframe_tx: UnboundedSender<String>, stats: Arc<Stats>) -> (Sender<DecoderMsg>, JoinHandle<()>) {
+/// `mac_tx`: JSON for the Mac on the video WebSocket (keyframe requests, frame acks).
+pub fn spawn(hwnd: HWND, fill: bool, mac_tx: UnboundedSender<String>, stats: Arc<Stats>) -> (Sender<DecoderMsg>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let raw = hwnd.0 as isize;
     let handle = std::thread::Builder::new()
         .name("deskbeam-video".into())
         .spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            run(HWND(raw as *mut c_void), fill, rx, keyframe_tx, stats);
+            run(HWND(raw as *mut c_void), fill, rx, mac_tx, stats);
             CoUninitialize();
         })
         .expect("spawn video thread");
     (tx, handle)
+}
+
+/// frame_ack bookkeeping: the last successfully decoded seq (not the max: a new stream or socket may restart
+/// numbering) and the last one acked.
+#[derive(Default)]
+struct Acks {
+    decoded: Option<u32>,
+    acked: Option<u32>,
+    since: u32,
+    last: Option<Instant>,
+}
+
+impl Acks {
+    fn decoded(&mut self, seq: u32) {
+        self.decoded = Some(seq);
+        self.since += 1;
+    }
+
+    /// The seq to acknowledge now, if it moved and 150 ms / 10 frames passed since the last ack.
+    fn due(&mut self) -> Option<u32> {
+        let seq = self.decoded.filter(|s| Some(*s) != self.acked)?;
+        if self.since < ACK_FRAMES && self.last.is_some_and(|t| t.elapsed() < ACK_INTERVAL) {
+            return None;
+        }
+        (self.acked, self.since, self.last) = (Some(seq), 0, Some(Instant::now()));
+        Some(seq)
+    }
 }
 
 struct StreamConfig {
@@ -99,7 +133,7 @@ struct StreamConfig {
     fps: f64,
 }
 
-unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: UnboundedSender<String>, stats: Arc<Stats>) {
+unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, mac_tx: UnboundedSender<String>, stats: Arc<Stats>) {
     let mut renderer = match Renderer::new(hwnd, fill) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -116,11 +150,12 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
     let (mut bytes, mut decoded, mut decode_time) = (0u64, 0u32, Duration::ZERO);
     let mut queue = QueueDelay::new(QUEUE_WINDOW_US);
     let mut queue_max = 0u64;
+    let mut acks = Acks::default();
 
     let mut request_keyframe = |force: bool| {
         if force || last_key_request.elapsed() > Duration::from_millis(500) {
             last_key_request = Instant::now();
-            let _ = keyframe_tx.send(protocol::request_keyframe());
+            let _ = mac_tx.send(protocol::request_keyframe());
         }
     };
 
@@ -128,6 +163,10 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
         let first = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(m) => m,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Static screen: the last decoded frame still gets acked.
+                if let Some(seq) = (!need_key).then(|| acks.due()).flatten() {
+                    let _ = mac_tx.send(protocol::frame_ack(seq));
+                }
                 stats.fps.store(0, Ordering::Relaxed);
                 stats.kbps.store(0, Ordering::Relaxed);
                 stats.queue_us.store(0, Ordering::Relaxed);
@@ -203,13 +242,14 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
                     }
                     config = StreamConfig { codec, width, height, fps };
                     queue.reset(); // a new stream may restart the Mac's clock
+                    acks = Acks::default();
                     if let Some(r) = renderer.as_mut() {
                         r.content = (width, height);
                         r.reset_inputs();
                     }
                     need_key = true;
                 }
-                DecoderMsg::Frame { key, ts_us, arrival_us, data } => {
+                DecoderMsg::Frame { key, ts_us, seq, arrival_us, data } => {
                     bytes += data.len() as u64;
                     queue_max = queue_max.max(queue.push(arrival_us, ts_us));
                     if need_key && !key {
@@ -239,6 +279,7 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
                     decoded += 1;
                     match result {
                         Ok(outputs) => {
+                            acks.decoded(seq);
                             if let Some(sample) = outputs.into_iter().last() {
                                 latest = Some(sample);
                             }
@@ -252,6 +293,12 @@ unsafe fn run(hwnd: HWND, fill: bool, rx: Receiver<DecoderMsg>, keyframe_tx: Unb
                         }
                     }
                 }
+            }
+        }
+        // Never while waiting for a keyframe: the decoder state behind that seq is gone (error, flush, device lost).
+        if !need_key {
+            if let Some(seq) = acks.due() {
+                let _ = mac_tx.send(protocol::frame_ack(seq));
             }
         }
         if let Some(sample) = latest.take() {
@@ -359,14 +406,18 @@ struct Processor {
     processor: ID3D11VideoProcessor,
     in_w: u32,
     in_h: u32,
+    /// Output (swap chain) size the processor was created for: the driver picks its scaler for this target.
+    out_w: u32,
+    out_h: u32,
 }
 
-/// CPU → GPU upload textures for decoders that output system-memory NV12.
+/// CPU → GPU upload textures for decoders that output system-memory NV12 / P010.
 struct Upload {
     staging: ID3D11Texture2D,
     gpu: ID3D11Texture2D,
     w: u32,
     h: u32,
+    format: DXGI_FORMAT,
 }
 
 /// Input views kept per (decoder texture, array slice); decoders cycle through a small surface pool.
@@ -561,7 +612,8 @@ impl Renderer {
     }
 
     unsafe fn ensure_processor(&mut self, w: u32, h: u32) -> Result<()> {
-        if self.vp.as_ref().is_some_and(|p| p.in_w == w && p.in_h == h) {
+        let (out_w, out_h) = (self.out_w.max(1), self.out_h.max(1));
+        if self.vp.as_ref().is_some_and(|p| (p.in_w, p.in_h, p.out_w, p.out_h) == (w, h, out_w, out_h)) {
             return Ok(());
         }
         self.vp = None;
@@ -574,8 +626,8 @@ impl Renderer {
             InputWidth: w,
             InputHeight: h,
             OutputFrameRate: rate,
-            OutputWidth: w,
-            OutputHeight: h,
+            OutputWidth: out_w,
+            OutputHeight: out_h,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
         let enumerator = self.vdevice.CreateVideoProcessorEnumerator(&desc)?;
@@ -598,11 +650,11 @@ impl Renderer {
         let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
         self.vcontext.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
 
-        self.vp = Some(Processor { enumerator, processor, in_w: w, in_h: h });
+        self.vp = Some(Processor { enumerator, processor, in_w: w, in_h: h, out_w, out_h });
         Ok(())
     }
 
-    /// NV12 texture slice → back buffer with Fit/Fill placement → Present.
+    /// NV12 / P010 texture slice → back buffer with Fit/Fill placement → Present.
     unsafe fn blit(&mut self, tex: &ID3D11Texture2D, index: u32) -> Result<()> {
         let mut td = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut td);
@@ -698,19 +750,20 @@ impl Renderer {
         r
     }
 
-    /// System-memory NV12 (software decoder without D3D11 support) → staging → GPU texture.
+    /// System-memory NV12 / P010 (software decoder without D3D11 support) → staging → GPU texture.
     unsafe fn upload_cpu(&mut self, buffer: &IMFMediaBuffer, dec: &Decoder) -> Result<ID3D11Texture2D> {
         let (w, h) = (dec.frame_w & !1, dec.frame_h & !1);
         if w == 0 || h == 0 {
             return Err(E_FAIL.into());
         }
-        if !self.upload.as_ref().is_some_and(|u| u.w == w && u.h == h) {
+        let format = if dec.p010 { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+        if !self.upload.as_ref().is_some_and(|u| u.w == w && u.h == h && u.format == format) {
             let mut desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
@@ -729,7 +782,7 @@ impl Renderer {
             }
             self.input_views.clear();
             match (staging, gpu) {
-                (Some(staging), Some(gpu)) => self.upload = Some(Upload { staging, gpu, w, h }),
+                (Some(staging), Some(gpu)) => self.upload = Some(Upload { staging, gpu, w, h, format }),
                 _ => return Err(E_FAIL.into()),
             }
         }
@@ -754,7 +807,7 @@ impl Renderer {
         if map.is_ok() {
             let dst = mapped.pData as *mut u8;
             let dpitch = mapped.RowPitch as isize;
-            let row = w as usize;
+            let row = w as usize * dec.bytes_per_sample(); // P010: 16-bit samples in both planes
             let uv_src = src.offset(pitch.abs() * dec.frame_h as isize);
             let uv_dst = dst.offset(dpitch * h as isize);
             for y in 0..h as isize {
@@ -794,19 +847,23 @@ impl Drop for Renderer {
 fn subtype(codec: Codec) -> GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
-        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Hevc | Codec::Hevc10 => MFVideoFormat_HEVC,
     }
 }
 
 /// Synchronous decoder MFTs only. Microsoft's H.264 and HEVC decoders are synchronous and decode on the
 /// GPU through DXVA once they get the D3D11 device manager; asynchronous vendor MFTs need an
 /// event-driven loop and are deliberately not used (they also wouldn't be advertised by the probe).
-unsafe fn create_mfts(codec: Codec) -> Vec<IMFTransform> {
+/// `output`: only MFTs registered for that output subtype.
+unsafe fn create_mfts(codec: Codec, output: Option<GUID>) -> Vec<IMFTransform> {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let output = output.map(|o| MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: o });
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-    if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut count).is_err() || list.is_null() {
+    if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), output.as_ref().map(|o| o as *const _), &mut list, &mut count).is_err()
+        || list.is_null()
+    {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -823,6 +880,9 @@ unsafe fn create_mfts(codec: Codec) -> Vec<IMFTransform> {
 
 pub struct Decoder {
     mft: IMFTransform,
+    codec: Codec,
+    /// Output is P010 (10-bit) rather than NV12.
+    p010: bool,
     /// Bumped whenever the output type is (re)negotiated: the decoder's surfaces may have been reallocated.
     generation: u32,
     provides_samples: bool,
@@ -841,7 +901,7 @@ impl Decoder {
             if gpu && manager.is_none() {
                 continue;
             }
-            for mft in create_mfts(codec) {
+            for mft in create_mfts(codec, None) {
                 match Decoder::setup(mft, codec, if gpu { manager } else { None }, width, height, fps) {
                     Ok(d) => return Ok(d),
                     Err(e) => last_err = e,
@@ -877,37 +937,55 @@ impl Decoder {
         input.SetUINT64(&MF_MT_FRAME_RATE, (fps_num << 32) | 1)?;
         input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        if codec == Codec::Hevc10 {
+            // Main 10 hint: lets the decoder offer P010 before the first SPS arrives.
+            let _ = input.SetUINT32(&MF_MT_VIDEO_PROFILE, eAVEncH265VProfile_Main_420_10.0 as u32);
+        }
         mft.SetInputType(0, &input, 0)?;
 
-        let mut d = Decoder { mft, generation: 0, provides_samples: false, out_size: 0, frame_w: w, frame_h: h, stride: w, hardware };
-        d.select_nv12_output()?;
+        let mut d = Decoder { mft, codec, p010: false, generation: 0, provides_samples: false, out_size: 0, frame_w: w, frame_h: h, stride: w, hardware };
+        d.select_output()?;
         d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         Ok(d)
     }
 
-    /// Also called on MF_E_TRANSFORM_STREAM_CHANGE (new resolution / surface layout).
-    unsafe fn select_nv12_output(&mut self) -> Result<()> {
-        let mut i = 0;
-        loop {
-            let t = self.mft.GetOutputAvailableType(0, i)?;
-            i += 1;
-            if t.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_NV12 {
-                continue;
-            }
-            self.mft.SetOutputType(0, &t, 0)?;
-            self.generation = self.generation.wrapping_add(1);
-            if let Ok(size) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
-                self.frame_w = (size >> 32) as u32;
-                self.frame_h = size as u32;
-            }
-            self.stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| (s as i32).unsigned_abs()).unwrap_or(self.frame_w);
-            let info = self.mft.GetOutputStreamInfo(0)?;
-            let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
-            self.provides_samples = info.dwFlags & provides != 0;
-            self.out_size = info.cbSize;
-            return Ok(());
+    fn bytes_per_sample(&self) -> usize {
+        if self.p010 {
+            2
+        } else {
+            1
         }
+    }
+
+    /// NV12 or P010 output, P010 first for HEVC Main 10 (NV12 first otherwise). Also called on
+    /// MF_E_TRANSFORM_STREAM_CHANGE (new resolution / surface layout, or P010 once a Main 10 SPS arrives).
+    unsafe fn select_output(&mut self) -> Result<()> {
+        let prefer = if self.codec == Codec::Hevc10 { [MFVideoFormat_P010, MFVideoFormat_NV12] } else { [MFVideoFormat_NV12, MFVideoFormat_P010] };
+        let mut offered = Vec::new();
+        for i in 0u32.. {
+            match self.mft.GetOutputAvailableType(0, i) {
+                Ok(t) => offered.push(t),
+                Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let pick = prefer.iter().find_map(|f| offered.iter().find(|t| t.GetGUID(&MF_MT_SUBTYPE).ok() == Some(*f)).map(|t| (t, *f)));
+        let Some((t, format)) = pick else { return Err(MF_E_NO_MORE_TYPES.into()) };
+        self.mft.SetOutputType(0, t, 0)?;
+        self.p010 = format == MFVideoFormat_P010;
+        self.generation = self.generation.wrapping_add(1);
+        if let Ok(size) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
+            self.frame_w = (size >> 32) as u32;
+            self.frame_h = size as u32;
+        }
+        let row_bytes = self.frame_w * self.bytes_per_sample() as u32;
+        self.stride = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| (s as i32).unsigned_abs()).unwrap_or(row_bytes);
+        let info = self.mft.GetOutputStreamInfo(0)?;
+        let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        self.provides_samples = info.dwFlags & provides != 0;
+        self.out_size = info.cbSize;
+        Ok(())
     }
 
     unsafe fn input_sample(au: &[u8], ts_us: u64, key: bool) -> Result<IMFSample> {
@@ -970,7 +1048,7 @@ impl Decoder {
                     }
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.select_nv12_output()?,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.select_output()?,
                 Err(e) => return Err(e),
             }
         }
@@ -984,13 +1062,46 @@ impl Decoder {
     }
 }
 
+/// The GPU decodes HEVC Main 10 into P010 surfaces and its video processor takes P010 input.
+unsafe fn gpu_supports_p010(device: &ID3D11Device) -> bool {
+    let Ok(vdevice) = device.cast::<ID3D11VideoDevice>() else { return false };
+    let decode = vdevice.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, DXGI_FORMAT_P010).is_ok_and(|b| b.as_bool());
+    let need = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_DECODER_OUTPUT.0) as u32;
+    let texture = device.CheckFormatSupport(DXGI_FORMAT_P010).is_ok_and(|f| f & need == need);
+    let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
+    let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        InputFrameRate: rate,
+        InputWidth: 1920,
+        InputHeight: 1080,
+        OutputFrameRate: rate,
+        OutputWidth: 1920,
+        OutputHeight: 1080,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+    };
+    let input = D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32;
+    let process = vdevice.CreateVideoProcessorEnumerator(&desc).and_then(|e| e.CheckVideoProcessorFormat(DXGI_FORMAT_P010)).is_ok_and(|f| f & input != 0);
+    decode && texture && process
+}
+
 /// Codecs this PC can decode, in preference order. HEVC only when a decoder MFT for it is installed
-/// (e.g. the "HEVC Video Extensions") and accepts a stream: never advertise what would fail.
+/// (e.g. the "HEVC Video Extensions") and accepts a stream; HEVC Main 10 only when, in addition, that decoder
+/// runs on the GPU, outputs P010 and the GPU decodes / processes P010: never advertise what would fail.
 pub fn probe_codecs() -> Vec<Codec> {
     let mut codecs = Vec::new();
     unsafe {
         let device = create_device().ok();
         let manager = device.as_ref().map(|d| &d.manager);
+        if let Some(dev) = &device {
+            let gpu = gpu_supports_p010(&dev.device);
+            let mft = gpu.then(|| Decoder::new(Codec::Hevc10, manager, 1920, 1080, 60.0).ok()).flatten();
+            // P010 offered up front (Main 10 profile hint), or at least registered as an output of an HEVC decoder.
+            let p010 = mft.as_ref().is_some_and(|d| d.hardware && (d.p010 || !create_mfts(Codec::Hevc10, Some(MFVideoFormat_P010)).is_empty()));
+            log(&format!("video: HEVC Main 10 probe: GPU P010 {gpu}, hardware P010 decoder {p010}"));
+            if p010 {
+                codecs.push(Codec::Hevc10);
+            }
+        }
         if Decoder::new(Codec::Hevc, manager, 1920, 1080, 60.0).is_ok() {
             codecs.push(Codec::Hevc);
         }

@@ -1,6 +1,6 @@
 //! Discovery (mDNS + manual host + last known endpoints), the control channel (Protocol §2) and the
-//! video/audio/input channel (Protocol §3) plus its dedicated audio socket (Protocol §4). Runs on the tokio
-//! runtime; reports to the UI via `ui::post`.
+//! video/audio/input channel (Protocol §3) plus its dedicated audio socket (Protocol §4) and the cursor shape /
+//! frame ack messages on it (Protocol §5). Runs on the tokio runtime; reports to the UI via `ui::post`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -11,7 +11,7 @@ use deskbeam_core::audio_ring::JitterBuffer;
 use deskbeam_core::auth;
 use deskbeam_core::endpoint::{self, format_host, ws_url, Endpoint, Source};
 use deskbeam_core::frames::{self, AudioFrame, Frame, FORMAT_I16LE};
-use deskbeam_core::protocol::{self, Codec, Inbound, SERVICE_TYPE};
+use deskbeam_core::protocol::{self, Codec, CursorMsg, Inbound, SERVICE_TYPE};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -801,15 +801,15 @@ fn push_audio(a: &AudioFrame, buffer: &Mutex<JitterBuffer>) {
 fn on_binary(data: Vec<u8>, sink: &VideoSink) {
     let arrival_us = mono_us();
     let video = match frames::parse(&data) {
-        Some(Frame::Video(v)) => Some((v.is_keyframe(), v.timestamp_us)),
+        Some(Frame::Video(v)) => Some((v.is_keyframe(), v.timestamp_us, v.seq)),
         Some(Frame::Audio(a)) => {
             push_audio(&a, &sink.audio); // older Macs (no audio socket) still send audio here
             None
         }
         None => None,
     };
-    if let Some((key, ts_us)) = video {
-        let _ = sink.decoder.send(DecoderMsg::Frame { key, ts_us, arrival_us, data });
+    if let Some((key, ts_us, seq)) = video {
+        let _ = sink.decoder.send(DecoderMsg::Frame { key, ts_us, seq, arrival_us, data });
     }
 }
 
@@ -826,6 +826,13 @@ fn on_text(text: &str, sink: &VideoSink) {
             ui::post(UiEvent::StreamOptions { audio: m.audio, control: m.control });
         }
         "stream_options" => ui::post(UiEvent::StreamOptions { audio: m.audio, control: m.control }),
+        "cursor" => {
+            // Base64 decoding + validation here, off the UI thread; the viewer builds the HICON.
+            if let Some(c) = CursorMsg::parse(text) {
+                let image = c.image();
+                ui::post(UiEvent::Cursor { visible: c.visible, hash: c.hash.filter(|h| !h.is_empty() && h.len() <= 64), image });
+            }
+        }
         _ => {}
     }
 }

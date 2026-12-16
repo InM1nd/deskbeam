@@ -31,7 +31,7 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
    }
    ```
    - `screenWidth` and `screenHeight` MUST be the target monitor's **true physical pixels** (e.g. `2560x1440`, `1920x1080`, `3840x2160`), NOT DPI-scaled logical units.
-   - `codecs` (optional): supported decoders in preference order (`"hevc"`, `"h264"`). If omitted, Mac defaults to `"h264"`.
+   - `codecs` (optional): supported decoders in preference order (`"hevc10"`, `"hevc"`, `"h264"`). If omitted, Mac defaults to `"h264"`. `"hevc10"` means HEVC Main 10-bit (4:2:0 P010 output).
 2. Mac replies with a challenge:
    ```json
    {
@@ -127,7 +127,7 @@ DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweig
      "control": true
    }
    ```
-   - `codecType`: `"hevc"` or `"h264"` (omitted in v1/v2.0 → infer `"h264"` when `codec` starts with `"avc1"` or `"hevc"` when `"hvc1"`/`"hev1"`).
+   - `codecType`: `"hevc10"`, `"hevc"`, or `"h264"` (omitted in v1/v2.0 → infer `"h264"` when `codec` starts with `"avc1"` or `"hevc"` when `"hvc1"`/`"hev1"`). `"bitDepth": 10` may also be included for `"hevc10"`.
    - Mac may also send `{"type":"stream_options","audio":true,"control":true}` over the video socket when toggled live.
 3. **Binary Frames (Mac → Windows) — 13-byte Big-Endian Header:**
    Byte `0` bit 7 (`0x80`) distinguishes Video (`0`) vs Audio (`1`).
@@ -185,3 +185,35 @@ To eliminate TCP head-of-line blocking behind large video keyframes, v1.2+ recei
 - Mac validates `sessionToken` and binds this socket as the active audio stream.
 - When an `"audio"` socket is connected, Mac sends all binary `0x80` audio frames exclusively on the `"audio"` socket.
 - Backwards compatibility: if no `"audio"` socket is connected, Mac continues sending `0x80` audio frames on the `"video"` socket as in v2.0/v2.1.
+
+## 5. Cursor Shape Sync & LTR Frame Acks (v2.3+, optional on Video Channel)
+
+1. **Cursor Shape (Mac → Windows, JSON text frame on `role: "video"` when `control` is ON):**
+   - First time a cursor image `hash` (16 lowercase hex chars) is sent during a video session:
+     ```json
+     {
+       "type": "cursor",
+       "visible": true,
+       "hash": "a1b2c3d4e5f60708",
+       "width": 32,
+       "height": 32,
+       "hotX": 4,
+       "hotY": 4,
+       "rgba": "<base64 straight RGBA32, width*height*4 bytes>"
+     }
+     ```
+     (`width` and `height` capped at `64`; `hotX`, `hotY` in `[0, width-1]` / `[0, height-1]`).
+   - Subsequent switches to an already-transmitted `hash` omit the bitmap payload:
+     ```json
+     { "type": "cursor", "visible": true, "hash": "a1b2c3d4e5f60708" }
+     ```
+   - Hidden cursor:
+     ```json
+     { "type": "cursor", "visible": false }
+     ```
+2. **LTR Frame Acknowledgment (Windows → Mac, JSON text frame on `role: "video"`):**
+   - Windows periodically acknowledges the highest `seq` successfully decoded (e.g. every ~150 ms or ~10 decoded frames):
+     ```json
+     { "type": "frame_ack", "seq": 12345 }
+     ```
+   - Mac uses acknowledged `seq` numbers to drive VideoToolbox Long-Term Reference (LTR) refreshes instead of 2 MB IDR keyframes when recovering from drops.

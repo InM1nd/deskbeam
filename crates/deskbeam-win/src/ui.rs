@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use deskbeam_core::endpoint::Endpoint;
-use deskbeam_core::protocol::Codec;
+use deskbeam_core::protocol::{Codec, CursorImage};
 use std::sync::OnceLock;
 
 use windows::core::{HSTRING, PCWSTR};
@@ -67,6 +67,8 @@ pub enum UiEvent {
     StreamStopped,
     StreamOptions { audio: Option<bool>, control: Option<bool> },
     VideoConfig { codec: Codec, width: u32, height: u32 },
+    /// Mac cursor shape (Protocol §5.1): `image` only the first time a `hash` is sent (already validated).
+    Cursor { visible: bool, hash: Option<String>, image: Option<CursorImage> },
     /// The user closed the viewer window.
     ViewerClosed,
     Menu(u32),

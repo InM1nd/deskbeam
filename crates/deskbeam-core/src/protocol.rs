@@ -1,5 +1,6 @@
-//! DeskBeam Wire Protocol v2.1 JSON text messages (see `PROTOCOL.md`).
+//! DeskBeam Wire Protocol v2.3 JSON text messages (see `PROTOCOL.md`).
 
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -10,6 +11,8 @@ pub const DEFAULT_PORT: u16 = 57820;
 pub enum Codec {
     H264,
     Hevc,
+    /// HEVC Main 10 (4:2:0, P010 decoder output).
+    Hevc10,
 }
 
 impl Codec {
@@ -17,13 +20,26 @@ impl Codec {
         match self {
             Codec::H264 => "h264",
             Codec::Hevc => "hevc",
+            Codec::Hevc10 => "hevc10",
         }
     }
 
-    /// `"hevc"`/`"h265"`/`"hvc1.…"`/`"hev1.…"` → HEVC, anything else (`"h264"`, `"avc1.…"`, unknown) → H.264.
+    /// Display name for the HUD, window title and settings card.
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+            Codec::Hevc10 => "HEVC10",
+        }
+    }
+
+    /// `"hevc10"` → HEVC Main 10, `"hevc"`/`"h265"`/`"hvc1.…"`/`"hev1.…"` → HEVC, anything else (`"h264"`, `"avc1.…"`,
+    /// unknown) → H.264.
     pub fn from_name(name: &str) -> Codec {
         let n = name.trim().to_ascii_lowercase();
-        if n == "hevc" || n == "h265" || n.starts_with("hvc1") || n.starts_with("hev1") {
+        if n == "hevc10" {
+            Codec::Hevc10
+        } else if n == "hevc" || n == "h265" || n.starts_with("hvc1") || n.starts_with("hev1") {
             Codec::Hevc
         } else {
             Codec::H264
@@ -88,6 +104,11 @@ pub fn viewer_closed() -> String {
 
 pub fn request_keyframe() -> String {
     r#"{"type":"request_keyframe"}"#.to_string()
+}
+
+/// Protocol §5.2: highest frame `seq` decoded so far (drives the Mac's LTR recovery).
+pub fn frame_ack(seq: u32) -> String {
+    json!({ "type": "frame_ack", "seq": seq }).to_string()
 }
 
 /// Shared clipboard text (Protocol §2.8, either direction on the control channel).
@@ -173,6 +194,8 @@ pub struct Inbound {
     pub audio: Option<bool>,
     pub control: Option<bool>,
     pub text: Option<String>,
+    /// video_config: `10` for HEVC Main 10.
+    pub bit_depth: Option<u8>,
 }
 
 impl Inbound {
@@ -181,9 +204,112 @@ impl Inbound {
         serde_json::from_str::<Inbound>(text).ok().filter(|m| !m.kind.is_empty())
     }
 
-    /// `codecType` when present, otherwise inferred from `codec` (`avc1.…` / `hvc1.…` / `hev1.…` / `h264` / `hevc`).
+    /// `codecType` when present, otherwise inferred from `codec` (`avc1.…` / `hvc1.…` / `hev1.…` / `h264` / `hevc`);
+    /// HEVC with `bitDepth: 10` is HEVC Main 10.
     pub fn codec_kind(&self) -> Codec {
-        Codec::from_name(self.codec_type.as_deref().or(self.codec.as_deref()).unwrap_or("h264"))
+        match Codec::from_name(self.codec_type.as_deref().or(self.codec.as_deref()).unwrap_or("h264")) {
+            Codec::Hevc if self.bit_depth == Some(10) => Codec::Hevc10,
+            c => c,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ cursor shape (Protocol §5.1, video channel)
+
+/// Largest cursor bitmap the Mac sends (and the largest this receiver accepts).
+pub const MAX_CURSOR_SIZE: u32 = 64;
+
+fn yes() -> bool {
+    true
+}
+
+/// `{"type":"cursor","visible":true,"hash":"…","width":32,"height":32,"hotX":4,"hotY":4,"rgba":"<base64>"}`;
+/// `rgba` (and the size / hotspot) only the first time a `hash` is sent in a video session.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorMsg {
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub hot_x: Option<u32>,
+    #[serde(default)]
+    pub hot_y: Option<u32>,
+    #[serde(default)]
+    pub rgba: Option<String>,
+}
+
+/// A validated cursor bitmap: straight (non-premultiplied) RGBA32, `width * height * 4` bytes, top row first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl CursorMsg {
+    /// None unless `text` is a `"cursor"` message.
+    pub fn parse(text: &str) -> Option<CursorMsg> {
+        #[derive(Deserialize)]
+        struct Kind {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let k: Kind = serde_json::from_str(text).ok()?;
+        if k.kind != "cursor" {
+            return None;
+        }
+        serde_json::from_str(text).ok()
+    }
+
+    /// The bitmap, when present and well-formed: size `1..=64` on both axes, exactly `width * height * 4` decoded
+    /// bytes; the hotspot is clamped into the image.
+    pub fn image(&self) -> Option<CursorImage> {
+        let (width, height) = (self.width?, self.height?);
+        if !(1..=MAX_CURSOR_SIZE).contains(&width) || !(1..=MAX_CURSOR_SIZE).contains(&height) {
+            return None;
+        }
+        let rgba = base64::engine::general_purpose::STANDARD.decode(self.rgba.as_deref()?.trim()).ok()?;
+        if rgba.len() != (width * height * 4) as usize {
+            return None;
+        }
+        let hot_x = self.hot_x.unwrap_or(0).min(width - 1);
+        let hot_y = self.hot_y.unwrap_or(0).min(height - 1);
+        Some(CursorImage { width, height, hot_x, hot_y, rgba })
+    }
+}
+
+impl CursorImage {
+    /// Premultiplied BGRA32 for a 32-bpp top-down DIB (the cursor's color bitmap). Fully transparent pixels are
+    /// black, so the AND mask alone keeps them invisible where alpha is ignored.
+    pub fn premultiplied_bgra(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rgba.len());
+        for p in self.rgba.chunks_exact(4) {
+            let a = p[3] as u32;
+            let pm = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+            out.extend_from_slice(&[pm(p[2]), pm(p[1]), pm(p[0]), p[3]]);
+        }
+        out
+    }
+
+    /// Monochrome AND mask (1 = transparent where alpha == 0), rows padded to 16 bits as `CreateBitmap` expects.
+    pub fn and_mask(&self) -> Vec<u8> {
+        let stride = (self.width as usize).div_ceil(16) * 2;
+        let mut mask = vec![0u8; stride * self.height as usize];
+        for (i, p) in self.rgba.chunks_exact(4).enumerate() {
+            if p[3] == 0 {
+                let (x, y) = (i % self.width as usize, i / self.width as usize);
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        mask
     }
 }
 
@@ -220,6 +346,8 @@ mod tests {
         assert_eq!(v(&display_info(3840, 2160, 2.0)), serde_json::json!({"type":"display_info","width":3840,"height":2160,"devicePixelRatio":2.0}));
         assert_eq!(v(&viewer_closed()), serde_json::json!({"type":"viewer_closed"}));
         assert_eq!(v(&request_keyframe()), serde_json::json!({"type":"request_keyframe"}));
+        assert_eq!(v(&frame_ack(12345)), serde_json::json!({"type":"frame_ack","seq":12345}));
+        assert_eq!(v(&frame_ack(u32::MAX)), serde_json::json!({"type":"frame_ack","seq":4294967295u32}));
         assert_eq!(v(&clipboard("a \"b\"\n€")), serde_json::json!({"type":"clipboard","text":"a \"b\"\n€"}));
     }
 
@@ -272,6 +400,98 @@ mod tests {
         assert_eq!(cfg(r#"{"type":"video_config","codec":"hev1.1.6.L150.90"}"#), Codec::Hevc);
         assert_eq!(cfg(r#"{"type":"video_config","codec":"avc1.640033","codecType":"hevc"}"#), Codec::Hevc);
         assert_eq!(cfg(r#"{"type":"video_config"}"#), Codec::H264);
+        assert_eq!(cfg(r#"{"type":"video_config","codec":"hvc1.2.4.L150.90","codecType":"hevc10","bitDepth":10}"#), Codec::Hevc10);
+        assert_eq!(cfg(r#"{"type":"video_config","codecType":"hevc10"}"#), Codec::Hevc10);
+        assert_eq!(cfg(r#"{"type":"video_config","codec":"hvc1.2.4.L150.90","bitDepth":10}"#), Codec::Hevc10);
+        assert_eq!(cfg(r#"{"type":"video_config","codecType":"hevc","bitDepth":8}"#), Codec::Hevc);
+        assert_eq!(cfg(r#"{"type":"video_config","codecType":"h264","bitDepth":10}"#), Codec::H264);
+        assert_eq!(Inbound::parse(r#"{"type":"video_config","bitDepth":10}"#).unwrap().bit_depth, Some(10));
+        assert_eq!(cfg(r#"{"type":"stream_start","codec":"hevc10"}"#), Codec::Hevc10);
+    }
+
+    #[test]
+    fn codec_names() {
+        for c in [Codec::H264, Codec::Hevc, Codec::Hevc10] {
+            assert_eq!(Codec::from_name(c.as_str()), c);
+        }
+        assert_eq!(Codec::from_name(" HEVC10 "), Codec::Hevc10);
+        assert_eq!((Codec::H264.label(), Codec::Hevc.label(), Codec::Hevc10.label()), ("H.264", "HEVC", "HEVC10"));
+        let m = v(&hello_control("id", "PC", "1.3.0", 1920, 1080, 1.0, &[Codec::Hevc10, Codec::Hevc, Codec::H264]));
+        assert_eq!(m["codecs"], serde_json::json!(["hevc10", "hevc", "h264"]));
+    }
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn parses_cursor_messages() {
+        let rgba: Vec<u8> = (0..2 * 2 * 4).map(|i| i as u8).collect();
+        let text = format!(r#"{{"type":"cursor","visible":true,"hash":"a1b2c3d4e5f60708","width":2,"height":2,"hotX":1,"hotY":0,"rgba":"{}"}}"#, b64(&rgba));
+        let c = CursorMsg::parse(&text).unwrap();
+        assert!(c.visible);
+        assert_eq!(c.hash.as_deref(), Some("a1b2c3d4e5f60708"));
+        assert_eq!((c.width, c.height, c.hot_x, c.hot_y), (Some(2), Some(2), Some(1), Some(0)));
+        assert_eq!(c.image(), Some(CursorImage { width: 2, height: 2, hot_x: 1, hot_y: 0, rgba }));
+
+        let hit = CursorMsg::parse(r#"{"type":"cursor","visible":true,"hash":"a1b2c3d4e5f60708"}"#).unwrap();
+        assert_eq!(hit.hash.as_deref(), Some("a1b2c3d4e5f60708"));
+        assert_eq!(hit.image(), None);
+
+        let hidden = CursorMsg::parse(r#"{"type":"cursor","visible":false}"#).unwrap();
+        assert!(!hidden.visible);
+        assert_eq!(hidden.hash, None);
+
+        assert!(CursorMsg::parse(r#"{"type":"cursor","hash":"ab"}"#).unwrap().visible); // visible defaults to true
+        assert!(CursorMsg::parse(r#"{"type":"video_config","width":2}"#).is_none());
+        assert!(CursorMsg::parse("not json").is_none());
+        assert!(CursorMsg::parse(r#"{"type":"cursor","width":-1}"#).is_none());
+    }
+
+    #[test]
+    fn cursor_image_validation() {
+        let msg = |w: u32, h: u32, hx: u32, hy: u32, bytes: &[u8]| CursorMsg {
+            visible: true,
+            hash: Some("h".into()),
+            width: Some(w),
+            height: Some(h),
+            hot_x: Some(hx),
+            hot_y: Some(hy),
+            rgba: Some(b64(bytes)),
+        };
+        assert!(msg(64, 64, 0, 0, &[0; 64 * 64 * 4]).image().is_some());
+        assert!(msg(65, 1, 0, 0, &[0; 65 * 4]).image().is_none()); // over the 64 cap
+        assert!(msg(0, 0, 0, 0, &[]).image().is_none());
+        assert!(msg(2, 2, 0, 0, &[0; 15]).image().is_none()); // wrong length
+        assert_eq!(msg(2, 3, 9, 9, &[0; 24]).image().map(|i| (i.hot_x, i.hot_y)), Some((1, 2))); // hotspot clamped
+        let mut bad = msg(1, 1, 0, 0, &[0; 4]);
+        bad.rgba = Some("@@@".into());
+        assert!(bad.image().is_none());
+        bad.rgba = None;
+        assert!(bad.image().is_none());
+    }
+
+    #[test]
+    fn cursor_bitmaps() {
+        // 17 px wide: the AND mask row needs two 16-bit words (4 bytes).
+        let mut rgba = vec![0u8; 17 * 2 * 4];
+        let opaque_red = [255, 0, 0, 255];
+        let half_white = [255, 255, 255, 128];
+        let clear_green = [0, 255, 0, 0];
+        rgba[0..4].copy_from_slice(&opaque_red);
+        rgba[4..8].copy_from_slice(&half_white);
+        rgba[8..12].copy_from_slice(&clear_green);
+        for p in 3..17 * 2 {
+            rgba[p * 4 + 3] = 255; // every other pixel opaque black
+        }
+        let img = CursorImage { width: 17, height: 2, hot_x: 0, hot_y: 0, rgba };
+        let bgra = img.premultiplied_bgra();
+        assert_eq!(&bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&bgra[4..8], &[128, 128, 128, 128]);
+        assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
+        let mask = img.and_mask();
+        assert_eq!(mask.len(), 4 * 2);
+        assert_eq!(mask, vec![0b0010_0000, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
