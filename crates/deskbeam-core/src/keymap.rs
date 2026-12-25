@@ -160,6 +160,15 @@ pub fn scan_to_code(scan: u16, extended: bool) -> Option<&'static str> {
     Some(code)
 }
 
+/// Inverse of [`scan_to_code`] for Open PC input: the `(scan code, extended)` to press for a W3C `code`.
+/// Two codes have two scan codes; the canonical one wins (PrintScreen = E0 37, Pause = 45).
+pub fn code_to_scan(code: &str) -> Option<(u16, bool)> {
+    if code == "PrintScreen" {
+        return Some((0x37, true));
+    }
+    [false, true].into_iter().flat_map(|ext| (0u16..=0x7F).map(move |scan| (scan, ext))).find(|&(scan, ext)| scan_to_code(scan, ext) == Some(code))
+}
+
 /// Swap Ctrl ↔ Cmd: the PC's Ctrl keys become Mac Cmd (Meta) and the Win keys become Ctrl.
 pub fn swap_ctrl_cmd(code: &str) -> &str {
     match code {
@@ -238,6 +247,31 @@ mod tests {
         assert_eq!(map_key(0x5C, true, true), Some("ControlRight"));
         assert_eq!(map_key(0x1D, false, false), Some("ControlLeft"));
         assert_eq!(map_key(0x2E, false, true), Some("KeyC"));
+    }
+
+    #[test]
+    fn code_to_scan_inverts_the_table() {
+        let mut n = 0;
+        for ext in [false, true] {
+            for scan in 0u16..=0xFF {
+                let Some(code) = scan_to_code(scan, ext) else { continue };
+                n += 1;
+                let back = code_to_scan(code).unwrap();
+                assert_eq!(scan_to_code(back.0, back.1), Some(code), "{code}");
+                let duplicate = matches!((code, scan, ext), ("PrintScreen", 0x54, false) | ("Pause", 0x46, true));
+                assert!(back == (scan, ext) || duplicate, "{code}: {back:?} != {:?}", (scan, ext));
+            }
+        }
+        assert!(n > 120);
+        assert_eq!(code_to_scan("KeyA"), Some((0x1E, false)));
+        assert_eq!(code_to_scan("ArrowUp"), Some((0x48, true)));
+        assert_eq!(code_to_scan("Numpad8"), Some((0x48, false)));
+        assert_eq!(code_to_scan("MetaLeft"), Some((0x5B, true)));
+        assert_eq!(code_to_scan("ControlRight"), Some((0x1D, true)));
+        assert_eq!(code_to_scan("PrintScreen"), Some((0x37, true)));
+        assert_eq!(code_to_scan("Pause"), Some((0x45, false)));
+        assert_eq!(code_to_scan("NoSuchKey"), None);
+        assert_eq!(code_to_scan(""), None);
     }
 
     #[test]

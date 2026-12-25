@@ -352,7 +352,9 @@ mod tests {
     }
 
     /// The fixed-ephemeral pair of §1.4.
-    fn vector_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, (Sealer, Opener), (Sealer, Opener)) {
+    type Pair = (Sealer, Opener);
+
+    fn vector_pair() -> (Vec<u8>, Vec<u8>, Vec<u8>, Pair, Pair) {
         let (psk, pro) = (psk(), prologue(DEVICE, CLIENT, false));
         let (ei, er) = ([0x11u8; 32], [0x22u8; 32]);
         let (init, msg1) = Initiator::start_with(builder(&psk, &pro).fixed_ephemeral_key_for_testing_only(&ei)).unwrap();
@@ -443,7 +445,7 @@ mod tests {
         assert!(matches!(parse_noise_reply(r#"{"type":"noise","msg":"@@"}"#), Err(Error::Protocol(_))));
     }
 
-    fn pair_with(psk_i: [u8; 32], pro_i: Vec<u8>, psk_r: [u8; 32], pro_r: Vec<u8>) -> Result<((Sealer, Opener), (Sealer, Opener)), Error> {
+    fn pair_with(psk_i: [u8; 32], pro_i: Vec<u8>, psk_r: [u8; 32], pro_r: Vec<u8>) -> Result<(Pair, Pair), Error> {
         let (init, msg1) = Initiator::start(&psk_i, &pro_i)?;
         let (msg2, rs, ro) = respond(&psk_r, &pro_r, &msg1)?;
         Ok((init.finish(&msg2)?, (rs, ro)))
