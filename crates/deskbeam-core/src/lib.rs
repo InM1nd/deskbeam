@@ -12,5 +12,6 @@ pub mod icon;
 pub mod keymap;
 pub mod layout;
 pub mod protocol;
+pub mod secure;
 pub mod sha256sums;
 pub mod version;
