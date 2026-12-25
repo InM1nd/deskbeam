@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use deskbeam_core::endpoint::{format_host, parse_host_port, Endpoint, Source};
-use deskbeam_core::protocol;
+use deskbeam_core::secure;
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -577,7 +577,7 @@ pub fn open_pair(net: UnboundedSender<NetCmd>, discovered: Vec<Endpoint>, pendin
     }
     let Some(mut f) = Form::new("Pair with Mac", 440.0, 452.0) else { return };
     f.label(0, 24.0, 20.0, 392.0, 30.0, "Pair with your Mac", Text::Title, palette::TEXT);
-    f.label(0, 24.0, 54.0, 392.0, 40.0, "In Cyclop on your Mac, start DeskBeam pairing, then enter the 6-digit code it shows.", Text::Small, palette::MUTED);
+    f.label(0, 24.0, 54.0, 392.0, 40.0, "In Cyclop on your Mac, start DeskBeam pairing, then enter the 12-character code it shows.", Text::Small, palette::MUTED);
 
     f.card(20.0, 100.0, 400.0, 240.0);
     f.label(0, 36.0, 114.0, 368.0, 16.0, "MAC", Text::Caption, palette::MUTED);
@@ -585,8 +585,9 @@ pub fn open_pair(net: UnboundedSender<NetCmd>, discovered: Vec<Endpoint>, pendin
     f.label(0, 36.0, 180.0, 368.0, 16.0, "OR ADDRESS", Text::Caption, palette::MUTED);
     let host = f.field(ID_HOST, 36.0, 200.0, 368.0, 36.0, "", "192.168.1.42:57820 or my-mac.tailnet.ts.net", 0, false);
     f.label(0, 36.0, 248.0, 368.0, 16.0, "PAIRING CODE", Text::Caption, palette::MUTED);
-    let code = f.field(ID_CODE, 36.0, 268.0, 368.0, 56.0, "", "", ES_NUMBER | ES_CENTER, true);
-    send(code, EM_LIMITTEXT, 6, 0);
+    // Any case, spaces and dashes (typed or pasted) are accepted; secure::normalize_code checks the rest.
+    let code = f.field(ID_CODE, 36.0, 268.0, 368.0, 56.0, "", "XXXX-XXXX-XXXX", ES_UPPERCASE | ES_CENTER, true);
+    send(code, EM_LIMITTEXT, 32, 0);
 
     f.label(ID_STATUS, 24.0, 352.0, 392.0, 40.0, "", Text::Small, palette::MUTED);
     f.button(ID_CANCEL, false, "Close", 214.0, 398.0, 96.0, 36.0, palette::BG);
@@ -638,11 +639,10 @@ impl PairDialog {
         if self.busy {
             return;
         }
-        let code = text_of(self.code).trim().to_string();
-        if !protocol::is_valid_pairing_code(&code) {
-            self.status("Enter the 6-digit code shown on your Mac.", palette::DANGER);
+        let Some(code) = secure::normalize_code(&text_of(self.code)) else {
+            self.status("Enter the 12-character code shown on your Mac, e.g. K7QM-2XWP-D4NR.", palette::DANGER);
             return;
-        }
+        };
         let manual = text_of(self.host);
         let target = if !manual.trim().is_empty() {
             match parse_host_port(&manual) {
@@ -715,7 +715,7 @@ fn status_color(status: Status) -> Rgb {
     match status {
         Status::Streaming => palette::ACCENT,
         Status::Connected => palette::GREEN,
-        Status::PairingRequired => AMBER,
+        Status::PairingRequired | Status::Outdated => AMBER,
         Status::Searching | Status::Connecting => palette::MUTED,
     }
 }

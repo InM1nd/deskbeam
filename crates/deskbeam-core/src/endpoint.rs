@@ -16,18 +16,20 @@ pub enum Source {
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
-    /// Known from mDNS TXT `id` or a saved pairing; learned from the challenge otherwise.
+    /// Known from mDNS TXT `id` or a saved pairing; learned from the welcome otherwise.
     pub device_id: Option<String>,
     pub name: Option<String>,
     pub source: Source,
     /// Other addresses the Mac advertised (e.g. Wi-Fi + Thunderbolt Bridge / Ethernet / USB-C link);
     /// the connection probes all of them and dials the fastest. `host` stays the identity (`key()`).
     pub alt_hosts: Vec<String>,
+    /// mDNS TXT `v` is not 3: the Mac runs a Cyclop that predates protocol v3.
+    pub outdated: bool,
 }
 
 impl Endpoint {
     pub fn new(host: &str, port: u16, source: Source) -> Endpoint {
-        Endpoint { host: host.to_string(), port, device_id: None, name: None, source, alt_hosts: Vec::new() }
+        Endpoint { host: host.to_string(), port, device_id: None, name: None, source, alt_hosts: Vec::new(), outdated: false }
     }
 
     pub fn key(&self) -> String {

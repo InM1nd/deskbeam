@@ -222,7 +222,7 @@ impl App {
                 dialogs::pair_pending(&endpoint);
                 self.pending_pair = Some(endpoint);
                 if notify && !dialogs::pair_open() {
-                    self.balloon(&format!("Pair with {name}"), "Click here and enter the 6-digit code shown on your Mac.", Some(BalloonAction::OpenPair));
+                    self.balloon(&format!("Pair with {name}"), "Click here and enter the 12-character code shown on your Mac.", Some(BalloonAction::OpenPair));
                 }
             }
             UiEvent::PairResult { ok, message } => {

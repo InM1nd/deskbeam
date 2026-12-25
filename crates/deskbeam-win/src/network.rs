@@ -1,6 +1,7 @@
 //! Discovery (mDNS + manual host + last known endpoints), the control channel (Protocol §2) and the
 //! video/audio/input channel (Protocol §3) plus its dedicated audio socket (Protocol §4) and the cursor shape /
-//! frame ack messages on it (Protocol §5). Runs on the tokio runtime; reports to the UI via `ui::post`.
+//! frame ack messages on it (Protocol §5). Every socket is a protocol v3 secure socket (`secure_ws`).
+//! Runs on the tokio runtime; reports to the UI via `ui::post`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -8,21 +9,18 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deskbeam_core::audio_ring::JitterBuffer;
-use deskbeam_core::auth;
-use deskbeam_core::endpoint::{self, format_host, ws_url, Endpoint, Source};
+use deskbeam_core::endpoint::{self, format_host, Endpoint, Source};
 use deskbeam_core::frames::{self, AudioFrame, Frame, FORMAT_I16LE};
-use deskbeam_core::protocol::{self, Codec, CursorMsg, Inbound, SERVICE_TYPE};
-use futures_util::stream::SplitSink;
-use futures_util::{SinkExt, StreamExt};
+use deskbeam_core::protocol::{self, Codec, CursorMsg, HostInfo, Inbound, SERVICE_TYPE};
+use deskbeam_core::secure::{self, Message as Plain, Welcome};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tokio::time::{interval_at, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async, WebSocketStream};
 
 use crate::display;
+use crate::secure_ws::{connect_secure, ConnectError, Key, SecureRx, SecureTx};
 use crate::storage::{log, Store};
 use crate::ui::{self, Status, StreamInfo, UiEvent};
 use crate::video::DecoderMsg;
@@ -31,35 +29,14 @@ const BACKOFF: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), 
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// After the secure opening: time for `auth_ok`, or for `pair_ok` on a pairing connection.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(20);
-const UNPAIRED_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Opening (10 s) + pair_ok, for the pairing dialog's overall deadline.
+const PAIR_DEADLINE: Duration = Duration::from_secs(5 + 10 + 20);
 /// TCP connect probe per advertised address when a Mac has several (Wi-Fi + wired link).
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
-/// Audio socket reconnect delays: an older Mac that rejects role "audio" is not hammered every second.
 const AUDIO_BACKOFF: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
-
-type Ws = WebSocketStream<TcpStream>;
-type WsTx = SplitSink<Ws, Message>;
-
-/// Opens `ws://host:port/` with TCP_NODELAY.
-async fn connect(host: &str, port: u16) -> Result<Ws, String> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    let _ = tcp.set_nodelay(true);
-    let (ws, _) = timeout(CONNECT_TIMEOUT, client_async(ws_url(host, port), tcp))
-        .await
-        .map_err(|_| "timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    Ok(ws)
-}
-
-async fn send(tx: &mut WsTx, text: String) -> Result<(), String> {
-    tx.send(Message::Text(text)).await.map_err(|e| e.to_string())
-}
 
 fn client_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string())
@@ -136,8 +113,9 @@ impl Discovery {
     fn on_event(&self, ev: ServiceEvent) {
         match ev {
             ServiceEvent::ServiceResolved(info) => {
-                // Protocol TXT: v=1, name=<Mac name>, id=<12-hex device id>
-                if info.get_property_val_str("v") != Some("1") || info.get_port() == 0 {
+                // Protocol TXT: v=3, name=<Mac name>, id=<12-hex device id>. Older Macs are listed too, so the user
+                // is told to update Cyclop instead of seeing nothing.
+                if info.get_port() == 0 {
                     return;
                 }
                 let mut v4: Vec<IpAddr> = info.get_addresses().iter().copied().filter(IpAddr::is_ipv4).collect();
@@ -150,6 +128,7 @@ impl Discovery {
                 e.device_id = info.get_property_val_str("id").filter(|i| !i.is_empty()).map(|i| i.to_ascii_lowercase());
                 e.name = Some(name);
                 e.alt_hosts = v4.iter().skip(1).map(IpAddr::to_string).collect();
+                e.outdated = info.get_property_val_str("v") != Some("3");
                 self.found.lock().unwrap().insert(fullname, e);
             }
             ServiceEvent::ServiceRemoved(_, fullname) => {
@@ -203,6 +182,7 @@ fn pick_address(addrs: impl Iterator<Item = IpAddr>) -> Option<IpAddr> {
 // ------------------------------------------------------------------ control channel
 
 pub enum NetCmd {
+    /// `code`: as typed; normalised (12 characters) before use.
     Pair { host: String, port: u16, code: String },
     /// Drop the connection and rescan (after settings / unpairing).
     Reconnect,
@@ -211,6 +191,26 @@ pub enum NetCmd {
     DisplayInfo,
     /// Local clipboard text for the Mac (only sent on an authenticated connection).
     Clipboard(String),
+}
+
+/// What a Mac's media sockets authenticate with: the clientId and secret of its control connection.
+#[derive(Clone)]
+pub struct MediaAuth {
+    pub client_id: String,
+    pub device_id: String,
+    pub psk: [u8; 32],
+}
+
+impl MediaAuth {
+    pub fn key(&self) -> Key<'_> {
+        Key::Paired { device_id: &self.device_id, psk: self.psk }
+    }
+}
+
+impl std::fmt::Debug for MediaAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MediaAuth {{ device_id: {}, .. }}", self.device_id) // never the secret
+    }
 }
 
 struct PendingPair {
@@ -222,14 +222,15 @@ struct PendingPair {
 
 struct Session {
     target: Endpoint,
-    /// Address actually dialed (the fastest of the target's addresses); video and audio sockets use it too.
+    /// Address actually dialed (the fastest of the target's addresses); media sockets use it too.
     host: String,
-    device_id: Option<String>,
+    device_id: String,
     device_name: String,
-    challenged: bool,
+    /// Opened with the pairing code: waits for `pair_ok` instead of `auth_ok`.
+    pairing: bool,
+    /// The secret the handshake used (or `pair_ok` delivered): the media sockets use it too.
+    psk: Option<[u8; 32]>,
     authed: bool,
-    awaiting_pairing: bool,
-    pairing_active: bool,
     streaming: bool,
     last_pong: Instant,
     deadline: Option<Instant>,
@@ -276,6 +277,16 @@ pub fn start(rt: &tokio::runtime::Runtime, store: Arc<Store>, disc: Arc<Discover
     tx
 }
 
+fn pairing_failure(reason: &str, name: &str) -> String {
+    match reason {
+        "bad_key" => format!("Wrong or expired code. Check the code shown on {name} and try again."),
+        "pairing_inactive" => format!("Pairing is not active on {name}. Start pairing in Cyclop, then enter the code it shows."),
+        r => format!("{name} refused pairing ({r})."),
+    }
+}
+
+const UPDATE_CYCLOP: &str = "Update Cyclop on your Mac: this DeskBeam needs protocol v3.";
+
 impl Control {
     fn set_status(&mut self, status: Status, text: String) {
         self.status = status;
@@ -293,6 +304,10 @@ impl Control {
         self.pair.as_ref().is_some_and(|p| target.same(&p.host, p.port))
     }
 
+    fn host_info(&self) -> HostInfo {
+        HostInfo::default()
+    }
+
     async fn run(mut self) {
         loop {
             if let Some(p) = &self.pair {
@@ -306,7 +321,7 @@ impl Control {
             let targets = match self.forced.clone() {
                 Some(f) => vec![f],
                 None => {
-                    if self.status != Status::PairingRequired {
+                    if !matches!(self.status, Status::PairingRequired | Status::Outdated) {
                         self.set_status(Status::Searching, "Searching for your Mac…".into());
                     }
                     let candidates = self.disc.candidates(&self.store.get());
@@ -355,7 +370,7 @@ impl Control {
                 continue;
             }
             match c.device_id.as_deref() {
-                None => unknown.push(c), // manual host: deviceId is only learned from the challenge
+                None => unknown.push(c), // manual host: deviceId is only learned from the welcome
                 Some(id) if cfg.find_paired(id).is_some() => paired.push(c),
                 Some(_) => {
                     if unpaired.is_none() {
@@ -367,9 +382,13 @@ impl Control {
         if paired.is_empty() && unknown.is_empty() {
             if let Some(u) = unpaired {
                 let name = u.name.clone().unwrap_or_else(|| u.host.clone());
-                self.set_status(Status::PairingRequired, format!("{name} found — pairing required"));
-                let notify = self.prompted.insert(u.device_id.clone().unwrap_or_else(|| u.key()));
-                ui::post(UiEvent::PairingRequired { name, endpoint: u, notify });
+                if u.outdated {
+                    self.set_status(Status::Outdated, format!("Update Cyclop on {name} to pair with this PC"));
+                } else {
+                    self.set_status(Status::PairingRequired, format!("{name} found — pairing required"));
+                    let notify = self.prompted.insert(u.device_id.clone().unwrap_or_else(|| u.key()));
+                    ui::post(UiEvent::PairingRequired { name, endpoint: u, notify });
+                }
             }
         }
         paired.extend(unknown);
@@ -379,14 +398,14 @@ impl Control {
     fn idle_cmd(&mut self, cmd: NetCmd) {
         match cmd {
             NetCmd::Pair { host, port, code } => {
-                if !protocol::is_valid_pairing_code(&code) {
-                    ui::post(UiEvent::PairResult { ok: false, message: "Enter the 6-digit code shown on your Mac.".into() });
+                let Some(code) = secure::normalize_code(&code) else {
+                    ui::post(UiEvent::PairResult { ok: false, message: "Enter the 12-character code shown on your Mac.".into() });
                     return;
-                }
+                };
                 let target = Endpoint::new(&host, port, Source::Pair);
                 self.needs_pairing.remove(&target.key());
                 self.last_error = None;
-                self.pair = Some(PendingPair { host, port, code, deadline: Instant::now() + CONNECT_TIMEOUT + HANDSHAKE_TIMEOUT + PAIR_TIMEOUT });
+                self.pair = Some(PendingPair { host, port, code, deadline: Instant::now() + PAIR_DEADLINE });
                 self.forced = Some(target);
             }
             NetCmd::Reconnect => {
@@ -397,42 +416,77 @@ impl Control {
         }
     }
 
+    /// The secure opening failed: tell the user what to do, never forget a secret over it.
+    fn opening_failed(&mut self, target: &Endpoint, err: ConnectError, pairing: bool) {
+        let name = target.name.clone().unwrap_or_else(|| target.host.clone());
+        match err {
+            ConnectError::Io(e) | ConnectError::Protocol(e) => {
+                if pairing {
+                    self.finish_pair(false, format!("Could not reach DeskBeam on {}:{} ({e}).", format_host(&target.host), target.port));
+                }
+                self.last_error = Some(e);
+            }
+            ConnectError::OldMac => {
+                log(&format!("network: {} does not speak protocol v3", target.label()));
+                if pairing {
+                    self.finish_pair(false, UPDATE_CYCLOP.into());
+                }
+                self.set_status(Status::Outdated, format!("Update Cyclop on {name} — it does not speak DeskBeam protocol v3"));
+                self.last_error = Some("old Cyclop".into());
+            }
+            ConnectError::NotPaired(welcome) => self.enter_pairing_required(target, &welcome),
+            ConnectError::Rejected { reason, welcome } => {
+                log(&format!("network: {} refused the handshake ({reason})", target.label()));
+                if pairing {
+                    self.needs_pairing.insert(target.key());
+                    self.finish_pair(false, pairing_failure(&reason, &welcome.device_name));
+                } else if reason == "unknown_client" || reason == "bad_key" {
+                    // The Mac no longer knows this PC: pair again. The stored secret stays.
+                    self.enter_pairing_required(target, &welcome);
+                } else {
+                    self.last_error = Some(format!("refused ({reason})"));
+                }
+            }
+        }
+    }
+
     /// One control connection until it closes. None = app exiting, Some(true) = was authenticated.
     async fn session(&mut self, target: Endpoint) -> Option<bool> {
         self.set_status(Status::Connecting, format!("Connecting to {}…", target.label()));
         let host = fastest_host(&target).await;
-        let ws = match connect(&host, target.port).await {
-            Ok(ws) => ws,
+        let cfg = self.store.get();
+        let pair_code = self.pair.as_ref().filter(|p| target.same(&p.host, p.port)).map(|p| p.code.clone());
+        let store = self.store.clone();
+        let lookup = move |id: &str| store.psk(id);
+        let key = match &pair_code {
+            Some(code) => Key::Pairing { code },
+            None => Key::Lookup(&lookup),
+        };
+        let (mut tx, mut rx, welcome) = match connect_secure(&host, target.port, &cfg.client_id, key).await {
+            Ok(c) => c,
             Err(e) => {
-                if self.pair_targets(&target) {
-                    let msg = format!("Could not reach DeskBeam on {}:{} ({e}).", format_host(&target.host), target.port);
-                    self.finish_pair(false, msg);
-                }
-                self.last_error = Some(e);
+                self.opening_failed(&target, e, pair_code.is_some());
                 return Some(false);
             }
         };
-        let (mut tx, mut rx) = ws.split();
-
+        let pairing = pair_code.is_some();
         let mut s = Session {
-            device_id: target.device_id.clone(),
-            device_name: target.name.clone().unwrap_or_else(|| target.host.clone()),
             target,
             host,
-            challenged: false,
+            psk: if pairing { None } else { self.store.psk(&welcome.device_id) },
+            device_id: welcome.device_id,
+            device_name: welcome.device_name,
+            pairing,
             authed: false,
-            awaiting_pairing: false,
-            pairing_active: false,
             streaming: false,
             last_pong: Instant::now(),
-            deadline: Some(Instant::now() + HANDSHAKE_TIMEOUT),
+            deadline: Some(Instant::now() + if pairing { PAIR_TIMEOUT } else { AUTH_TIMEOUT }),
         };
 
-        let cfg = self.store.get();
         let mon = display::preferred(cfg.preferred_monitor.as_deref());
-        let hello = protocol::hello_control(&cfg.client_id, &self.client_name, crate::VERSION, mon.width, mon.height, mon.scale(), &self.codecs);
+        let hello = protocol::hello_control(&self.client_name, crate::VERSION, mon.width, mon.height, mon.scale(), &self.codecs, self.host_info());
         let mut quit = false;
-        if let Err(e) = send(&mut tx, hello).await {
+        if let Err(e) = tx.send_json(&hello).await {
             self.last_error = Some(e);
         } else {
             let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -440,28 +494,29 @@ impl Control {
             loop {
                 let deadline = s.deadline.unwrap_or_else(far_future);
                 tokio::select! {
-                    msg = rx.next() => match msg {
-                        Some(Ok(Message::Text(text))) => {
+                    msg = rx.recv() => match msg {
+                        Some(Ok(Plain::Json(text))) => {
                             if let Some(m) = Inbound::parse(&text) {
-                                if let Err(e) = self.on_message(&mut s, m, &mut tx).await {
+                                if let Err(e) = self.on_message(&mut s, m) {
                                     self.last_error = Some(e);
                                     break;
                                 }
                             }
                         }
-                        Some(Ok(Message::Close(_))) | None => break,
-                        Some(Ok(_)) => {}
+                        Some(Ok(Plain::Media(_))) => {}
                         Some(Err(e)) => {
-                            self.last_error = Some(e.to_string());
+                            log(&format!("network: control connection: {e}"));
+                            self.last_error = Some(e);
                             break;
                         }
+                        None => break,
                     },
                     _ = ping.tick(), if s.authed => {
                         if s.last_pong.elapsed() > PONG_TIMEOUT {
                             self.last_error = Some("no pong for 15 s".into());
                             break;
                         }
-                        if let Err(e) = send(&mut tx, protocol::ping(now_ms())).await {
+                        if let Err(e) = tx.send_json(&protocol::ping(now_ms())).await {
                             self.last_error = Some(e);
                             break;
                         }
@@ -484,11 +539,8 @@ impl Control {
                 }
             }
         }
-        let _ = tx.close().await;
+        tx.close().await;
 
-        if s.awaiting_pairing && !s.authed {
-            self.needs_pairing.insert(s.target.key());
-        }
         if self.pair_targets(&s.target) {
             let msg = if self.last_error.as_deref() == Some("timed out") {
                 "The Mac did not answer. Please try again.".to_string()
@@ -509,69 +561,33 @@ impl Control {
         Some(s.authed)
     }
 
-    async fn on_message(&mut self, s: &mut Session, m: Inbound, tx: &mut WsTx) -> Result<(), String> {
+    fn on_message(&mut self, s: &mut Session, m: Inbound) -> Result<(), String> {
         match m.kind.as_str() {
-            "challenge" => {
-                if let Some(id) = m.device_id.as_deref().filter(|i| !i.is_empty()) {
-                    s.device_id = Some(id.to_ascii_lowercase());
-                }
-                if let Some(n) = m.device_name.as_deref().filter(|n| !n.trim().is_empty()) {
-                    s.device_name = n.to_string();
-                }
-                s.pairing_active = m.pairing_active.unwrap_or(false);
-                s.challenged = true;
-                if self.pair_targets(&s.target) {
-                    let code = self.pair.as_ref().map(|p| p.code.clone()).unwrap_or_default();
-                    let cfg = self.store.get();
-                    send(tx, protocol::pair(&code, &cfg.client_id, &self.client_name)).await?;
-                    s.deadline = Some(Instant::now() + PAIR_TIMEOUT);
-                } else {
-                    let secret = s.device_id.as_deref().and_then(|id| self.store.secret(id));
-                    match (secret, m.nonce.as_deref().filter(|n| !n.is_empty())) {
-                        (Some(secret), Some(nonce)) => {
-                            let cfg = self.store.get();
-                            send(tx, protocol::auth(&auth::hmac_hex(&secret, nonce), &cfg.client_id, &self.client_name)).await?;
-                        }
-                        _ => self.enter_pairing_required(s),
-                    }
-                }
-            }
-            "auth_ok" => self.mark_authenticated(s, m.device_id.as_deref(), m.device_name.as_deref()),
-            "auth_required" => {
-                // Stored secret rejected (the Mac forgot this PC): pair again on this connection.
-                s.pairing_active = m.pairing_active.unwrap_or(false);
-                self.enter_pairing_required(s);
-            }
-            "pair_ok" => {
-                let device_id = m.device_id.as_deref().filter(|i| !i.is_empty()).map(str::to_ascii_lowercase).or_else(|| s.device_id.clone());
-                let secret = m.shared_secret.as_deref().filter(|x| auth::is_hex64(x));
-                match (device_id, secret) {
-                    (Some(id), Some(secret)) => {
-                        let name = m.device_name.as_deref().filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| s.device_name.clone());
-                        self.store.upsert_paired(&id, &name, secret, &s.target.host, s.target.port);
-                        self.mark_authenticated(s, Some(&id), Some(&name)); // pair_ok authenticates this connection
-                        self.prompted.remove(&id);
-                        self.finish_pair(true, format!("Paired with {name}."));
-                    }
-                    _ => self.finish_pair(false, "The Mac sent an invalid pairing response.".into()),
-                }
-            }
-            "pair_error" => {
-                s.deadline = Some(Instant::now() + UNPAIRED_IDLE_TIMEOUT); // the user may retry with a new code
-                let reason = m.reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "Pairing failed.".into());
-                self.finish_pair(false, reason);
+            "auth_ok" if !s.pairing => self.mark_authenticated(s, m.device_name.as_deref()),
+            "pair_ok" if s.pairing && !s.authed => {
+                let same_mac = m.device_id.as_deref().is_none_or(|id| id.eq_ignore_ascii_case(&s.device_id));
+                let secret = m.shared_secret.as_deref().map(str::to_ascii_lowercase);
+                let Some((secret, psk)) = secret.and_then(|x| secure::secret_psk(&x).map(|p| (x, p))).filter(|_| same_mac) else {
+                    self.finish_pair(false, "The Mac sent an invalid pairing response.".into());
+                    return Err("invalid pair_ok".into());
+                };
+                let name = m.device_name.as_deref().filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| s.device_name.clone());
+                self.store.upsert_paired(&s.device_id, &name, &secret, &s.target.host, s.target.port);
+                s.psk = Some(psk);
+                self.mark_authenticated(s, Some(&name)); // pair_ok authenticates this connection
+                self.prompted.remove(&s.device_id);
+                self.finish_pair(true, format!("Paired with {name}."));
             }
             "pong" => s.last_pong = Instant::now(),
             "stream_start" => {
                 let Some(token) = m.session_token.clone().filter(|t| !t.is_empty()) else { return Ok(()) };
-                if !s.authed {
-                    return Ok(());
-                }
+                let (true, Some(psk)) = (s.authed, s.psk) else { return Ok(()) };
                 let ws_port = m.ws_port.and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).unwrap_or(s.target.port);
                 let info = StreamInfo {
                     host: s.host.clone(),
                     ws_port,
                     session_token: token,
+                    auth: MediaAuth { client_id: self.store.get().client_id, device_id: s.device_id.clone(), psk },
                     mac_name: s.device_name.clone(),
                     mode: m.mode.clone().unwrap_or_else(|| "mirror".into()),
                     codec: m.codec_kind(),
@@ -608,72 +624,46 @@ impl Control {
         Ok(())
     }
 
-    fn enter_pairing_required(&mut self, s: &mut Session) {
-        s.awaiting_pairing = true;
-        if self.pair.is_none() {
-            s.deadline = Some(Instant::now() + UNPAIRED_IDLE_TIMEOUT);
-        }
-        let name = s.device_name.clone();
-        let text = if s.pairing_active {
+    fn enter_pairing_required(&mut self, target: &Endpoint, welcome: &Welcome) {
+        self.needs_pairing.insert(target.key());
+        let name = welcome.device_name.clone();
+        let text = if welcome.pairing_active {
             format!("Enter the pairing code shown on {name}")
         } else {
             format!("Pairing required — start pairing on {name}")
         };
         self.set_status(Status::PairingRequired, text);
-        let mut endpoint = s.target.clone();
-        endpoint.device_id = s.device_id.clone();
+        let mut endpoint = target.clone();
+        endpoint.device_id = Some(welcome.device_id.clone());
         endpoint.name = Some(name.clone());
-        let notify = self.prompted.insert(s.device_id.clone().unwrap_or_else(|| s.target.key()));
+        let notify = self.prompted.insert(welcome.device_id.clone());
         ui::post(UiEvent::PairingRequired { name, endpoint, notify });
     }
 
-    fn mark_authenticated(&mut self, s: &mut Session, device_id: Option<&str>, device_name: Option<&str>) {
-        if let Some(id) = device_id.filter(|i| !i.is_empty()) {
-            s.device_id = Some(id.to_ascii_lowercase());
-        }
+    fn mark_authenticated(&mut self, s: &mut Session, device_name: Option<&str>) {
         if let Some(n) = device_name.filter(|n| !n.trim().is_empty()) {
             s.device_name = n.to_string();
         }
         s.authed = true;
-        s.awaiting_pairing = false;
         s.deadline = None; // no more handshake / pairing deadline
         s.last_pong = Instant::now();
         self.attempt = 0;
         self.last_error = None;
-        if let Some(id) = &s.device_id {
-            self.store.update_last_endpoint(id, Some(&s.device_name), &s.target.host, s.target.port);
-        }
+        self.store.update_last_endpoint(&s.device_id, Some(&s.device_name), &s.target.host, s.target.port);
         self.needs_pairing.remove(&s.target.key());
         self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
     }
 
-    async fn session_cmd(&mut self, cmd: NetCmd, s: &mut Session, tx: &mut WsTx) -> Flow {
+    async fn session_cmd(&mut self, cmd: NetCmd, s: &mut Session, tx: &mut SecureTx) -> Flow {
         match cmd {
             NetCmd::Pair { host, port, code } => {
-                if !protocol::is_valid_pairing_code(&code) {
-                    ui::post(UiEvent::PairResult { ok: false, message: "Enter the 6-digit code shown on your Mac.".into() });
+                if s.target.same(&host, port) && s.authed && !s.pairing {
+                    ui::post(UiEvent::PairResult { ok: true, message: format!("Already paired with {}.", s.device_name) });
                     return Flow::Continue;
                 }
-                if s.target.same(&host, port) {
-                    if s.authed {
-                        ui::post(UiEvent::PairResult { ok: true, message: format!("Already paired with {}.", s.device_name) });
-                        return Flow::Continue;
-                    }
-                    self.needs_pairing.remove(&s.target.key());
-                    let deadline = Instant::now() + PAIR_TIMEOUT + HANDSHAKE_TIMEOUT;
-                    self.pair = Some(PendingPair { host, port, code: code.clone(), deadline });
-                    if s.challenged {
-                        let cfg = self.store.get();
-                        if send(tx, protocol::pair(&code, &cfg.client_id, &self.client_name)).await.is_err() {
-                            return Flow::Exit;
-                        }
-                        s.deadline = Some(Instant::now() + PAIR_TIMEOUT);
-                    }
-                    Flow::Continue
-                } else {
-                    self.idle_cmd(NetCmd::Pair { host, port, code });
-                    Flow::Exit
-                }
+                // The code is part of the Noise handshake: pairing always takes a new connection.
+                self.idle_cmd(NetCmd::Pair { host, port, code });
+                Flow::Exit
             }
             NetCmd::Reconnect => {
                 self.idle_cmd(NetCmd::Reconnect);
@@ -684,7 +674,7 @@ impl Control {
                     s.streaming = false;
                     self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
                 }
-                if s.authed && send(tx, protocol::viewer_closed()).await.is_err() {
+                if s.authed && tx.send_json(&protocol::viewer_closed()).await.is_err() {
                     return Flow::Exit;
                 }
                 Flow::Continue
@@ -692,14 +682,14 @@ impl Control {
             NetCmd::DisplayInfo => {
                 if s.authed {
                     let mon = display::preferred(self.store.get().preferred_monitor.as_deref());
-                    if send(tx, protocol::display_info(mon.width, mon.height, mon.scale())).await.is_err() {
+                    if tx.send_json(&protocol::display_info(mon.width, mon.height, mon.scale())).await.is_err() {
                         return Flow::Exit;
                     }
                 }
                 Flow::Continue
             }
             NetCmd::Clipboard(text) => {
-                if s.authed && send(tx, protocol::clipboard(&text)).await.is_err() {
+                if s.authed && tx.send_json(&protocol::clipboard(&text)).await.is_err() {
                     return Flow::Exit;
                 }
                 Flow::Continue
@@ -708,10 +698,10 @@ impl Control {
     }
 }
 
-// ------------------------------------------------------------------ video + audio + input channel
+// ------------------------------------------------------------------ video + audio + input channel (Share Mac)
 
 /// Aborts the task when dropped: the audio socket lives exactly as long as its video connection.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -727,33 +717,21 @@ pub struct VideoSink {
 /// Runs until `input` closes (viewer gone) or the task is aborted; reconnects after 1 s on drops.
 pub async fn run_video(info: StreamInfo, width: u32, height: u32, sink: VideoSink, mut input: UnboundedReceiver<String>) {
     loop {
-        if let Ok(ws) = connect(&info.host, info.ws_port).await {
-            let (mut tx, mut rx) = ws.split();
-            if send(&mut tx, protocol::hello_video(&info.session_token, width, height)).await.is_ok() {
-                // Dedicated audio socket (Protocol §4): audio never waits behind a large keyframe on this one.
-                // Dropped (aborted) when this connection ends, the viewer closes or the stream stops.
-                let _audio = AbortOnDrop(tokio::spawn(run_audio(info.host.clone(), info.ws_port, info.session_token.clone(), sink.audio.clone())));
-                loop {
-                    tokio::select! {
-                        msg = rx.next() => match msg {
-                            Some(Ok(Message::Binary(data))) => on_binary(data, &sink),
-                            Some(Ok(Message::Text(text))) => on_text(&text, &sink),
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                            Some(Ok(_)) => {}
-                        },
-                        out = input.recv() => match out {
-                            Some(text) => {
-                                if send(&mut tx, text).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => return,
-                        },
+        match connect_secure(&info.host, info.ws_port, &info.auth.client_id, info.auth.key()).await {
+            Ok((mut tx, mut rx, _)) => {
+                if tx.send_json(&protocol::hello_video(&info.session_token, width, height)).await.is_ok() {
+                    // Dedicated audio socket (Protocol §4): audio never waits behind a large keyframe on this one.
+                    // Dropped (aborted) when this connection ends, the viewer closes or the stream stops.
+                    let audio = run_audio(info.host.clone(), info.ws_port, info.session_token.clone(), info.auth.clone(), sink.audio.clone());
+                    let _audio = AbortOnDrop(tokio::spawn(audio));
+                    if video_loop(&mut tx, &mut rx, &sink, &mut input).await {
+                        return;
                     }
                 }
             }
+            Err(e) => log(&format!("video: cannot open the video socket: {e}")),
         }
-        // ponytail: fixed 1 s retry while the viewer is open; stream_stop on the control channel ends it.
+        // shortcut: fixed 1 s retry while the viewer is open; stream_stop on the control channel ends it.
         tokio::select! {
             _ = sleep(Duration::from_secs(1)) => {}
             out = input.recv() => {
@@ -765,24 +743,43 @@ pub async fn run_video(info: StreamInfo, width: u32, height: u32, sink: VideoSin
     }
 }
 
+/// True when the viewer is gone (stop for good), false when the connection dropped.
+async fn video_loop(tx: &mut SecureTx, rx: &mut SecureRx, sink: &VideoSink, input: &mut UnboundedReceiver<String>) -> bool {
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(Ok(Plain::Media(data))) => on_binary(data, sink),
+                Some(Ok(Plain::Json(text))) => on_text(&text, sink),
+                Some(Err(e)) => {
+                    log(&format!("video: {e}"));
+                    return false;
+                }
+                None => return false,
+            },
+            out = input.recv() => match out {
+                Some(text) => {
+                    if tx.send_json(&text).await.is_err() {
+                        return false;
+                    }
+                }
+                None => return true,
+            },
+        }
+    }
+}
+
 /// Protocol §4 audio socket: reconnects on its own while the video connection that spawned it is alive.
-async fn run_audio(host: String, port: u16, session_token: String, audio: Arc<Mutex<JitterBuffer>>) {
+async fn run_audio(host: String, port: u16, session_token: String, auth: MediaAuth, audio: Arc<Mutex<JitterBuffer>>) {
     let mut attempt = 0;
     loop {
-        if let Ok(ws) = connect(&host, port).await {
-            let (mut tx, mut rx) = ws.split();
-            if send(&mut tx, protocol::hello_audio(&session_token)).await.is_ok() {
-                // Reading keeps tungstenite answering pings.
-                while let Some(Ok(msg)) = rx.next().await {
-                    match msg {
-                        Message::Binary(data) => {
-                            if let Some(Frame::Audio(a)) = frames::parse(&data) {
-                                push_audio(&a, &audio);
-                                attempt = 0; // the Mac speaks role "audio": reconnect quickly after a drop
-                            }
+        if let Ok((mut tx, mut rx, _)) = connect_secure(&host, port, &auth.client_id, auth.key()).await {
+            if tx.send_json(&protocol::hello_audio(&session_token)).await.is_ok() {
+                while let Some(Ok(msg)) = rx.recv().await {
+                    if let Plain::Media(data) = msg {
+                        if let Some(Frame::Audio(a)) = frames::parse(&data) {
+                            push_audio(&a, &audio);
+                            attempt = 0; // working: reconnect quickly after a drop
                         }
-                        Message::Close(_) => break,
-                        _ => {}
                     }
                 }
             }
@@ -798,17 +795,11 @@ fn push_audio(a: &AudioFrame, buffer: &Mutex<JitterBuffer>) {
     }
 }
 
+/// Video frames only: audio travels on its own socket (Protocol §4).
 fn on_binary(data: Vec<u8>, sink: &VideoSink) {
     let arrival_us = mono_us();
-    let video = match frames::parse(&data) {
-        Some(Frame::Video(v)) => Some((v.is_keyframe(), v.timestamp_us, v.seq)),
-        Some(Frame::Audio(a)) => {
-            push_audio(&a, &sink.audio); // older Macs (no audio socket) still send audio here
-            None
-        }
-        None => None,
-    };
-    if let Some((key, ts_us, seq)) = video {
+    if let Some(Frame::Video(v)) = frames::parse(&data) {
+        let (key, ts_us, seq) = (v.is_keyframe(), v.timestamp_us, v.seq);
         let _ = sink.decoder.send(DecoderMsg::Frame { key, ts_us, seq, arrival_us, data });
     }
 }

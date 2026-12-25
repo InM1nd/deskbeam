@@ -69,6 +69,11 @@ impl Store {
         unprotect(&enc)
     }
 
+    /// The Noise PSK of a paired Mac.
+    pub fn psk(&self, device_id: &str) -> Option<[u8; 32]> {
+        self.secret(device_id).and_then(|s| deskbeam_core::secure::secret_psk(&s))
+    }
+
     pub fn upsert_paired(&self, device_id: &str, name: &str, secret: &str, host: &str, port: u16) {
         let Some(encrypted) = protect(secret) else { return };
         self.update(|c| {
@@ -80,6 +85,7 @@ impl Store {
             m.encrypted_secret = encrypted;
             m.last_host = Some(host.to_string());
             m.last_port = port as i32;
+            m.protocol = deskbeam_core::config::PAIRING_PROTOCOL;
         });
     }
 

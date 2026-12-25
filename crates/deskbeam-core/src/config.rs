@@ -1,5 +1,6 @@
 //! `%LOCALAPPDATA%\DeskBeam\config.json`. Key names are camelCase and identical to DeskBeam 0.x
-//! (.NET `JsonSerializerDefaults.Web`), so an update keeps every pairing.
+//! (.NET `JsonSerializerDefaults.Web`), so an update keeps the settings and the clientId. Pairings made before
+//! protocol v3 are dropped: their secrets travelled in clear text, and v3 never uses them.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,11 +14,25 @@ pub struct PairedMac {
     pub last_host: Option<String>,
     /// Kept as i32 like 0.x wrote it: an out-of-range value must not make the whole file unreadable.
     pub last_port: i32,
+    /// Wire protocol the pairing was made with; anything but [`PAIRING_PROTOCOL`] is discarded on load.
+    /// Missing (written before v3) means 0, not the struct default.
+    #[serde(default)]
+    pub protocol: u32,
 }
+
+/// Pairings made over protocol v3 (Noise) are the only ones used.
+pub const PAIRING_PROTOCOL: u32 = 3;
 
 impl Default for PairedMac {
     fn default() -> Self {
-        PairedMac { device_id: String::new(), device_name: String::new(), encrypted_secret: String::new(), last_host: None, last_port: 0 }
+        PairedMac {
+            device_id: String::new(),
+            device_name: String::new(),
+            encrypted_secret: String::new(),
+            last_host: None,
+            last_port: 0,
+            protocol: PAIRING_PROTOCOL,
+        }
     }
 }
 
@@ -49,6 +64,8 @@ pub struct Config {
     pub muted: bool,
     /// Shared text clipboard with the Mac (Protocol §2.8).
     pub sync_clipboard: bool,
+    /// Open PC (Protocol §6): a paired Mac may show and control this PC.
+    pub allow_open_pc: bool,
 }
 
 impl Default for Config {
@@ -64,6 +81,7 @@ impl Default for Config {
             auto_update_check: true,
             muted: false,
             sync_clipboard: true,
+            allow_open_pc: true,
         }
     }
 }
@@ -79,7 +97,7 @@ impl Config {
         if uuid::Uuid::parse_str(&c.client_id).is_err() {
             c.client_id = new_client_id();
         }
-        c.paired_macs.retain(|m| !m.device_id.is_empty());
+        c.paired_macs.retain(|m| !m.device_id.is_empty() && m.protocol == PAIRING_PROTOCOL);
         if c.manual_host.as_deref().is_some_and(|h| h.trim().is_empty()) {
             c.manual_host = None;
         }
@@ -124,14 +142,11 @@ mod tests {
 }"#;
 
     #[test]
-    fn reads_v020_config() {
+    fn reads_v020_config_but_drops_its_pairings() {
         let c = Config::from_json(V020);
         assert_eq!(c.client_id, "6f1c1e9e-6a55-4a8e-9a49-0c2a3b4c5d6e");
-        assert_eq!(c.paired_macs.len(), 1);
-        let m = c.find_paired("0A1B2C3D4E5F").unwrap();
-        assert_eq!(m.device_name, "MacBook Pro");
-        assert_eq!(m.encrypted_secret, "AQAAANCMnd8BFdERjHoAwE/Cl+s=");
-        assert_eq!(m.last_endpoint(), Some(("192.168.1.42".to_string(), 57820)));
+        assert!(c.paired_macs.is_empty(), "v2 pairings must not be used");
+        assert!(c.allow_open_pc, "missing key defaults to on");
         assert_eq!(c.preferred_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
         assert!(!c.start_fullscreen);
         assert!(c.swap_ctrl_cmd);
@@ -142,10 +157,23 @@ mod tests {
     }
 
     #[test]
+    fn keeps_v3_pairings() {
+        let json = V020.replace(r#""lastPort": 57820"#, r#""lastPort": 57820, "protocol": 3"#);
+        let c = Config::from_json(&json);
+        assert_eq!(c.paired_macs.len(), 1);
+        let m = c.find_paired("0A1B2C3D4E5F").unwrap();
+        assert_eq!(m.device_name, "MacBook Pro");
+        assert_eq!(m.encrypted_secret, "AQAAANCMnd8BFdERjHoAwE/Cl+s=");
+        assert_eq!(m.last_endpoint(), Some(("192.168.1.42".to_string(), 57820)));
+        assert_eq!(Config::from_json(&json.replace(r#""protocol": 3"#, r#""protocol": 2"#)).paired_macs.len(), 0);
+    }
+
+    #[test]
     fn round_trips_with_same_keys() {
-        let c = Config::from_json(V020);
+        let c = Config::from_json(&V020.replace(r#""lastPort": 57820"#, r#""lastPort": 57820, "protocol": 3"#));
+        assert_eq!(c.paired_macs.len(), 1);
         let json = c.to_json();
-        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard"] {
+        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard", "allowOpenPc", "protocol"] {
             assert!(json.contains(&format!("\"{key}\"")), "missing {key}");
         }
         assert_eq!(Config::from_json(&json), c);
@@ -170,7 +198,7 @@ mod tests {
 
     #[test]
     fn bad_port_does_not_lose_pairing() {
-        let c = Config::from_json(r#"{"pairedMacs":[{"deviceId":"abc","lastHost":"h","lastPort":70000}]}"#);
+        let c = Config::from_json(r#"{"pairedMacs":[{"deviceId":"abc","lastHost":"h","lastPort":70000,"protocol":3}]}"#);
         assert_eq!(c.paired_macs.len(), 1);
         assert_eq!(c.paired_macs[0].last_endpoint(), None);
     }

@@ -1,4 +1,4 @@
-//! DeskBeam — native Windows receiver for the DeskBeam Wire Protocol v2.1 (see PROTOCOL.md).
+//! DeskBeam — native Windows app for the DeskBeam Wire Protocol v3 (see PROTOCOL.md).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
@@ -17,6 +17,8 @@ mod hud;
 mod network;
 #[cfg(windows)]
 mod paint;
+#[cfg(windows)]
+mod secure_ws;
 #[cfg(windows)]
 mod storage;
 #[cfg(windows)]

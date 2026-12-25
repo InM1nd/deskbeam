@@ -15,7 +15,7 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let hash = line[..64].to_ascii_lowercase();
-        if !crate::auth::is_hex64(&hash) {
+        if !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
         let mut file = line[space..].trim();

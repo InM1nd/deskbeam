@@ -41,6 +41,8 @@ pub enum Status {
     PairingRequired,
     Connected,
     Streaming,
+    /// The Mac runs a Cyclop without protocol v3.
+    Outdated,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +50,7 @@ pub struct StreamInfo {
     pub host: String,
     pub ws_port: u16,
     pub session_token: String,
+    pub auth: crate::network::MediaAuth,
     pub mac_name: String,
     pub mode: String,
     pub codec: Codec,

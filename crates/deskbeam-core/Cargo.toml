@@ -1,6 +1,6 @@
 [package]
 name = "deskbeam-core"
-description = "DeskBeam Wire Protocol v2.3 and platform-independent receiver logic"
+description = "DeskBeam Wire Protocol v3 and platform-independent logic"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,3 +19,5 @@ snow = "0.9"
 [dev-dependencies]
 # examples/gen_ico.rs only (PNG compression for the 256 px icon image)
 miniz_oxide = "0.8"
+# examples/fake_pc.rs only (a blocking WebSocket client, so the fake PC runs on macOS / Linux too)
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

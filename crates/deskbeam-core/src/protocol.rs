@@ -1,4 +1,4 @@
-//! DeskBeam Wire Protocol v2.3 JSON text messages (see `PROTOCOL.md`).
+//! DeskBeam Wire Protocol v3 JSON messages (see `PROTOCOL.md`); they travel inside the Noise transport (`secure`).
 
 use base64::Engine;
 use serde::Deserialize;
@@ -49,28 +49,33 @@ impl Codec {
 
 // ------------------------------------------------------------------ outbound (Windows → Mac)
 
-pub fn hello_control(
-    client_id: &str,
-    client_name: &str,
-    version: &str,
-    screen_width: u32,
-    screen_height: u32,
-    device_pixel_ratio: f64,
-    codecs: &[Codec],
-) -> String {
+/// `host` of the control hello and `host_info`: may this PC be opened (Open PC), and does the DeskBeam service
+/// make UAC prompts, the lock screen and elevated windows visible and controllable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostInfo {
+    pub available: bool,
+    pub secure_desktop: bool,
+}
+
+/// First transport message of the control socket (the Noise `clientId` identifies this PC).
+pub fn hello_control(client_name: &str, version: &str, screen_width: u32, screen_height: u32, device_pixel_ratio: f64, codecs: &[Codec], host: HostInfo) -> String {
     let codecs: Vec<&str> = codecs.iter().map(|c| c.as_str()).collect();
     json!({
         "type": "hello",
         "role": "control",
-        "clientId": client_id,
         "clientName": client_name,
         "version": version,
         "screenWidth": screen_width,
         "screenHeight": screen_height,
         "devicePixelRatio": device_pixel_ratio,
         "codecs": codecs,
+        "host": { "available": host.available, "secureDesktop": host.secure_desktop },
     })
     .to_string()
+}
+
+pub fn host_info(host: HostInfo) -> String {
+    json!({ "type": "host_info", "available": host.available, "secureDesktop": host.secure_desktop }).to_string()
 }
 
 pub fn hello_video(session_token: &str, width: u32, height: u32) -> String {
@@ -82,12 +87,74 @@ pub fn hello_audio(session_token: &str) -> String {
     json!({ "type": "hello", "role": "audio", "sessionToken": session_token }).to_string()
 }
 
-pub fn auth(hmac: &str, client_id: &str, client_name: &str) -> String {
-    json!({ "type": "auth", "hmac": hmac, "clientId": client_id, "clientName": client_name }).to_string()
+/// Protocol §6.2 / §6.3: the Open PC media sockets.
+pub fn hello_pc(role: &str, session_token: &str) -> String {
+    json!({ "type": "hello", "role": role, "sessionToken": session_token }).to_string()
 }
 
-pub fn pair(code: &str, client_id: &str, client_name: &str) -> String {
-    json!({ "type": "pair", "code": code, "clientId": client_id, "clientName": client_name }).to_string()
+pub fn pc_stop() -> String {
+    r#"{"type":"pc_stop"}"#.to_string()
+}
+
+/// `reason`: `disabled`, `no_encoder`, `capture_failed`, `locked` or `internal`; `message`: English detail.
+pub fn pc_error(session_token: &str, reason: &str, message: &str) -> String {
+    json!({ "type": "pc_error", "sessionToken": session_token, "reason": reason, "message": message }).to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcMonitor {
+    /// `\\.\DISPLAYn`
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// Protocol §6.2.1, sent first on `pc_video` and again whenever any field changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcConfig {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub monitor: String,
+    pub monitors: Vec<PcMonitor>,
+    pub secure_desktop: bool,
+}
+
+impl PcConfig {
+    pub fn to_json(&self) -> String {
+        let monitors: Vec<serde_json::Value> = self
+            .monitors
+            .iter()
+            .map(|m| json!({ "id": m.id, "name": m.name, "width": m.width, "height": m.height, "primary": m.primary }))
+            .collect();
+        json!({
+            "type": "pc_config",
+            "codecType": self.codec.as_str(),
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+            "monitor": self.monitor,
+            "monitors": monitors,
+            "secureDesktop": self.secure_desktop,
+        })
+        .to_string()
+    }
+}
+
+/// Protocol §5.1 / §6.2.3 cursor message; the bitmap goes with the first use of a `hash` on a socket only.
+pub fn cursor(visible: bool, hash: &str, image: Option<&CursorImage>) -> String {
+    match (visible, image) {
+        (false, _) => r#"{"type":"cursor","visible":false}"#.to_string(),
+        (true, None) => json!({ "type": "cursor", "visible": true, "hash": hash }).to_string(),
+        (true, Some(i)) => json!({
+            "type": "cursor", "visible": true, "hash": hash, "width": i.width, "height": i.height, "hotX": i.hot_x, "hotY": i.hot_y,
+            "rgba": base64::engine::general_purpose::STANDARD.encode(&i.rgba),
+        })
+        .to_string(),
+    }
 }
 
 pub fn ping(ts_ms: u64) -> String {
@@ -114,11 +181,6 @@ pub fn frame_ack(seq: u32) -> String {
 /// Shared clipboard text (Protocol §2.8, either direction on the control channel).
 pub fn clipboard(text: &str) -> String {
     json!({ "type": "clipboard", "text": text }).to_string()
-}
-
-/// True for a 6-digit numeric pairing code.
-pub fn is_valid_pairing_code(code: &str) -> bool {
-    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
 }
 
 // ------------------------------------------------------------------ remote input (video channel)
@@ -169,14 +231,14 @@ pub fn input_key(down: bool, code: &str, repeat: bool, m: Modifiers) -> String {
 
 // ------------------------------------------------------------------ inbound (Mac → Windows)
 
-/// Union of every Mac → Windows message: challenge, auth_ok, auth_required, pair_ok, pair_error, pong,
-/// stream_start, stream_options, stream_stop, clipboard (control) and video_config / stream_options (video).
+/// Union of every Mac → Windows message: auth_ok, pair_ok, pong, stream_start, stream_options, stream_stop,
+/// clipboard, pc_start, pc_stop, pc_error (control), video_config / stream_options (video) and request_keyframe,
+/// pc_options, release_all (pc_video). `input` is parsed separately (`pc::Input`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Inbound {
     #[serde(rename = "type")]
     pub kind: String,
-    pub nonce: Option<String>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub pairing_active: Option<bool>,
@@ -196,6 +258,11 @@ pub struct Inbound {
     pub text: Option<String>,
     /// video_config: `10` for HEVC Main 10.
     pub bit_depth: Option<u8>,
+    /// pc_start: what the Mac decodes, best first.
+    pub codecs: Option<Vec<String>>,
+    /// pc_start / pc_options: a `pc_config` monitor id (`null` = the primary one).
+    pub monitor: Option<String>,
+    pub message: Option<String>,
 }
 
 impl Inbound {
@@ -324,24 +391,21 @@ mod tests {
 
     #[test]
     fn hello_control_shape() {
-        let m = v(&hello_control("id", "PC", "1.0.0", 2560, 1440, 1.25, &[Codec::Hevc, Codec::H264]));
-        assert_eq!(m["type"], "hello");
-        assert_eq!(m["role"], "control");
-        assert_eq!(m["clientId"], "id");
-        assert_eq!(m["clientName"], "PC");
-        assert_eq!(m["version"], "1.0.0");
-        assert_eq!(m["screenWidth"], 2560);
-        assert_eq!(m["screenHeight"], 1440);
-        assert_eq!(m["devicePixelRatio"], 1.25);
-        assert_eq!(m["codecs"], serde_json::json!(["hevc", "h264"]));
+        let host = HostInfo { available: true, secure_desktop: false };
+        let m = v(&hello_control("PC", "2.0.0", 2560, 1440, 1.25, &[Codec::Hevc, Codec::H264], host));
+        assert_eq!(
+            m,
+            serde_json::json!({"type":"hello","role":"control","clientName":"PC","version":"2.0.0","screenWidth":2560,"screenHeight":1440,
+                "devicePixelRatio":1.25,"codecs":["hevc","h264"],"host":{"available":true,"secureDesktop":false}})
+        );
+        assert_eq!(v(&host_info(HostInfo { available: false, secure_desktop: true })), serde_json::json!({"type":"host_info","available":false,"secureDesktop":true}));
     }
 
     #[test]
     fn outbound_messages() {
         assert_eq!(v(&hello_video("tok", 1920, 1080)), serde_json::json!({"type":"hello","role":"video","sessionToken":"tok","width":1920,"height":1080}));
         assert_eq!(v(&hello_audio("tok")), serde_json::json!({"type":"hello","role":"audio","sessionToken":"tok"}));
-        assert_eq!(v(&auth("h", "c", "n")), serde_json::json!({"type":"auth","hmac":"h","clientId":"c","clientName":"n"}));
-        assert_eq!(v(&pair("123456", "c", "n")), serde_json::json!({"type":"pair","code":"123456","clientId":"c","clientName":"n"}));
+        assert_eq!(v(&hello_pc("pc_video", "tok")), serde_json::json!({"type":"hello","role":"pc_video","sessionToken":"tok"}));
         assert_eq!(v(&ping(1700000000000)), serde_json::json!({"type":"ping","ts":1700000000000u64}));
         assert_eq!(v(&display_info(3840, 2160, 2.0)), serde_json::json!({"type":"display_info","width":3840,"height":2160,"devicePixelRatio":2.0}));
         assert_eq!(v(&viewer_closed()), serde_json::json!({"type":"viewer_closed"}));
@@ -349,6 +413,49 @@ mod tests {
         assert_eq!(v(&frame_ack(12345)), serde_json::json!({"type":"frame_ack","seq":12345}));
         assert_eq!(v(&frame_ack(u32::MAX)), serde_json::json!({"type":"frame_ack","seq":4294967295u32}));
         assert_eq!(v(&clipboard("a \"b\"\n€")), serde_json::json!({"type":"clipboard","text":"a \"b\"\n€"}));
+        assert_eq!(v(&pc_stop()), serde_json::json!({"type":"pc_stop"}));
+        assert_eq!(
+            v(&pc_error("t", "no_encoder", "No H.264 encoder")),
+            serde_json::json!({"type":"pc_error","sessionToken":"t","reason":"no_encoder","message":"No H.264 encoder"})
+        );
+    }
+
+    #[test]
+    fn pc_config_shape() {
+        let c = PcConfig {
+            codec: Codec::Hevc,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            monitor: r"\\.\DISPLAY1".into(),
+            monitors: vec![PcMonitor { id: r"\\.\DISPLAY1".into(), name: "1. DISPLAY1".into(), width: 2560, height: 1440, primary: true }],
+            secure_desktop: false,
+        };
+        assert_eq!(
+            v(&c.to_json()),
+            serde_json::json!({"type":"pc_config","codecType":"hevc","width":2560,"height":1440,"fps":60,"monitor":"\\\\.\\DISPLAY1",
+                "monitors":[{"id":"\\\\.\\DISPLAY1","name":"1. DISPLAY1","width":2560,"height":1440,"primary":true}],"secureDesktop":false})
+        );
+    }
+
+    #[test]
+    fn cursor_messages_round_trip() {
+        let img = CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, rgba: vec![1, 2, 3, 4, 5, 6, 7, 8] };
+        let full = CursorMsg::parse(&cursor(true, "a1b2c3d4e5f60708", Some(&img))).unwrap();
+        assert_eq!(full.image(), Some(img.clone()));
+        assert_eq!(full.hash.as_deref(), Some("a1b2c3d4e5f60708"));
+        assert_eq!(v(&cursor(true, "a1b2c3d4e5f60708", None)), serde_json::json!({"type":"cursor","visible":true,"hash":"a1b2c3d4e5f60708"}));
+        assert_eq!(v(&cursor(false, "x", Some(&img))), serde_json::json!({"type":"cursor","visible":false}));
+    }
+
+    #[test]
+    fn parses_pc_start() {
+        let m = Inbound::parse(r#"{"type":"pc_start","sessionToken":"t","wsPort":57820,"codecs":["hevc","h264"],"fps":120,"audio":true,"monitor":null}"#).unwrap();
+        assert_eq!(m.codecs, Some(vec!["hevc".to_string(), "h264".to_string()]));
+        assert_eq!((m.fps, m.audio, m.monitor), (Some(120.0), Some(true), None));
+        let o = Inbound::parse(r#"{"type":"pc_options","monitor":"\\\\.\\DISPLAY2"}"#).unwrap();
+        assert_eq!(o.monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert_eq!(o.audio, None);
     }
 
     #[test]
@@ -375,11 +482,10 @@ mod tests {
 
     #[test]
     fn parses_inbound() {
-        let c = Inbound::parse(r#"{"type":"challenge","nonce":"ab","deviceId":"0a1b2c3d4e5f","deviceName":"MacBook","pairingActive":true}"#).unwrap();
-        assert_eq!(c.kind, "challenge");
-        assert_eq!(c.nonce.as_deref(), Some("ab"));
+        let c = Inbound::parse(r#"{"type":"pair_ok","sharedSecret":"ab","deviceId":"0a1b2c3d4e5f","deviceName":"MacBook"}"#).unwrap();
+        assert_eq!(c.kind, "pair_ok");
+        assert_eq!(c.shared_secret.as_deref(), Some("ab"));
         assert_eq!(c.device_id.as_deref(), Some("0a1b2c3d4e5f"));
-        assert_eq!(c.pairing_active, Some(true));
 
         let s = Inbound::parse(r#"{"type":"stream_start","sessionToken":"t","wsPort":57820,"mode":"extend","codec":"hevc","fps":60,"width":2560,"height":1440,"audio":true,"control":false,"extra":[1]}"#).unwrap();
         assert_eq!(s.ws_port, Some(57820));
@@ -416,7 +522,7 @@ mod tests {
         }
         assert_eq!(Codec::from_name(" HEVC10 "), Codec::Hevc10);
         assert_eq!((Codec::H264.label(), Codec::Hevc.label(), Codec::Hevc10.label()), ("H.264", "HEVC", "HEVC10"));
-        let m = v(&hello_control("id", "PC", "1.3.0", 1920, 1080, 1.0, &[Codec::Hevc10, Codec::Hevc, Codec::H264]));
+        let m = v(&hello_control("PC", "1.3.0", 1920, 1080, 1.0, &[Codec::Hevc10, Codec::Hevc, Codec::H264], HostInfo::default()));
         assert_eq!(m["codecs"], serde_json::json!(["hevc10", "hevc", "h264"]));
     }
 
@@ -492,13 +598,5 @@ mod tests {
         let mask = img.and_mask();
         assert_eq!(mask.len(), 4 * 2);
         assert_eq!(mask, vec![0b0010_0000, 0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn pairing_codes() {
-        assert!(is_valid_pairing_code("482913"));
-        assert!(!is_valid_pairing_code("48291"));
-        assert!(!is_valid_pairing_code("48291a"));
-        assert!(!is_valid_pairing_code("٤٨٢٩١٣")); // non-ASCII digits
     }
 }
