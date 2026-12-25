@@ -1,6 +1,6 @@
 # DeskBeam
 
-**DeskBeam** is an ultra-lightweight native Windows receiver for 1-click, low-latency Mac → Windows screen sharing over LAN or Tailscale. Built to pair seamlessly with [Cyclop](https://github.com/InM1nd/cyclop_enchanced) on macOS (or any sender implementing [DeskBeam Wire Protocol](PROTOCOL.md) v2.1+; v2.3 adds cursor shapes, frame acks and HEVC 10-bit).
+**DeskBeam** is an ultra-lightweight native Windows app for 1-click, low-latency screen sharing between a Mac and a PC over LAN or Tailscale, in both directions: **Share Mac** (the Mac's screen on Windows) and **Open PC** (this PC's screen, sound, mouse and keyboard on the Mac). Built to pair with [Cyclop](https://github.com/InM1nd/cyclop_enchanced) on macOS, or anything that implements [DeskBeam Wire Protocol](PROTOCOL.md) v3. Every connection is end-to-end encrypted and authenticated (Noise `NNpsk0`).
 
 - **Single ~5 MB `.exe` in pure Rust** — zero .NET, zero WebView2, zero runtime installs. Native Win32 + Direct3D 11 + Media Foundation + WASAPI.
 - **Hardware GPU decoding (HEVC 10-bit, HEVC / H.265 & H.264)** — HEVC Main 10 (`P010`) is advertised only when the GPU decodes and processes `P010`, otherwise 8-bit HEVC / H.264 as before. NV12 / P010 → BGRA conversion and BT.709 color-accurate scaling directly on the GPU via `ID3D11VideoProcessor` into a low-latency waitable flip-model swap chain (`MaximumFrameLatency(1)`).
@@ -10,6 +10,7 @@
 - **LTR recovery** — DeskBeam acknowledges decoded frames (~every 150 ms), so after a network drop the Mac can refresh from a Long-Term Reference frame instead of sending a full keyframe.
 - **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
 - **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
+- **Open PC** — the Mac can open this PC: hardware HEVC / H.264 encoding on the GPU that owns the monitor (Desktop Duplication → GPU colour conversion → Media Foundation hardware encoder, no pixel on the CPU), PC sound, and the Mac's mouse and keyboard by scan code. Only paired Macs, only while **Allow paired Macs to open this PC** is on.
 - **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
 
 ---
@@ -23,18 +24,18 @@
 
 **Requirements:** Windows 10 (1903+) or Windows 11 x64. For HEVC (H.265) decoding, Windows **HEVC Video Extensions** must be installed (already present on most PCs); if unavailable, DeskBeam automatically negotiates H.264.
 
-Upgrading from older versions is automatic via **Check for Updates…** in the tray — existing pairings and settings (`%LOCALAPPDATA%\DeskBeam\config.json`) are preserved.
+Upgrading from older versions is automatic via **Check for Updates…** in the tray — settings (`%LOCALAPPDATA%\DeskBeam\config.json`) are preserved. **DeskBeam 2.0 speaks protocol v3 only:** pair each Mac once more (old pairings are not used any more), and update Cyclop on the Mac — an older Cyclop shows as "Update Cyclop on your Mac".
 
 ---
 
 ## Pairing with Cyclop (Mac)
 
-1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair PC**. A 6-digit pairing code appears (valid for 5 minutes).
+1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair PC**. A 12-character pairing code appears, like `K7QM-2XWP-D4NR` (valid for 5 minutes).
 2. On Windows, the **Pair with Mac** dialog opens automatically on first run (or via tray menu → **Pair with Mac…**).
 3. Select the discovered Mac — or enter its address manually (`192.168.1.42:57820` or a Tailscale MagicDNS hostname).
-4. Enter the 6-digit code and click **Pair**. DeskBeam will reconnect automatically from now on.
+4. Type or paste the code (case, spaces and dashes don't matter) and click **Pair**. DeskBeam will reconnect automatically from now on.
 
-Pairing secrets are encrypted with Windows DPAPI (`CurrentUser`) in `%LOCALAPPDATA%\DeskBeam\config.json`.
+The code never crosses the network: it keys the encrypted handshake, and the Mac then hands over a fresh 256-bit secret. That secret is encrypted with Windows DPAPI (`CurrentUser`) in `%LOCALAPPDATA%\DeskBeam\config.json`. A wrong code or a Mac that forgot this PC never deletes it.
 
 ---
 
@@ -64,9 +65,30 @@ While controlling the Mac, the HUD waits ~350 ms at the very top edge so it neve
 
 ---
 
+## Open PC (control this PC from your Mac)
+
+Start it from Cyclop on the Mac. While a session runs, the tray tooltip says **"&lt;Mac&gt; is controlling this PC"**, and the tray menu has **Stop remote session**; quitting DeskBeam stops it too. Turn **Allow paired Macs to open this PC** off in Settings to refuse every request (it is on by default).
+
+- **Picture:** the selected monitor (switchable from the Mac) at its own resolution (scaled down only above 4K), up to the Mac's frame rate and the monitor's refresh rate. The GPU's own HEVC or H.264 encoder is used (low latency, constant bitrate, no B-frames); Microsoft's software H.264 encoder is the fallback. A still screen costs nothing: after a few refinement frames nothing is sent until something changes.
+- **Sound:** whatever the PC plays (default output device, followed when it changes), 48 kHz stereo.
+- **Input:** mouse and keys arrive by physical position (scan code), so the PC's keyboard layout applies. Every held key and button is released when the Mac window loses focus, when the session ends, and when DeskBeam quits. The PC and its display stay awake during a session.
+- **Clipboard sync** keeps working.
+
+**Limits.** DeskBeam runs as your user, so Windows keeps a few screens from it: **UAC prompts, the lock / sign-in screen and windows of elevated (administrator) apps** can't be shown or controlled — the picture pauses on the secure desktop, and a session that stays on the lock screen for a minute ends with "locked". DeskBeam 2.0 has no system service to get around this. After a reboot nobody is signed in, so sign in on the PC once before opening it from the Mac.
+
+Check what Open PC would use on this PC, without connecting or saving anything:
+
+```powershell
+DeskBeam.exe --selftest-host
+```
+
+It lists adapters and monitors, captures each monitor (in GPU memory only), encodes 120 frames with each encoder (latency p50 / p95, sizes) and opens the sound loopback device.
+
+---
+
 ## Network & Firewall Note
 
-All connections are initiated **from Windows → Mac** (no inbound Windows Firewall rules required).
+All connections are initiated **from Windows → Mac**, Open PC included (no inbound Windows Firewall rules required).
 If automatic Bonjour discovery is blocked by Windows:
 1. Open **Settings → Network & Internet → Wi-Fi / Ethernet → Network profile type → Private**.
 2. Or enter your Mac's `IP:port` (shown in Cyclop) or Tailscale address in **Manual Mac address**.
@@ -84,17 +106,26 @@ Runtime logs (selected GPU/CPU decoder, video/audio diagnostics): `%LOCALAPPDATA
 ## Architecture & Building
 
 ```
-crates/deskbeam-core   Cross-platform library: protocol v2.1+, binary frames, HMAC auth, semver,
+crates/deskbeam-core   Cross-platform library: protocol v3 messages, Noise secure transport, binary frames,
+                       Annex B helpers, Open PC input / pacing / cursor / PCM conversion, semver,
                        SHA256SUMS parser, scan-code keymap, Fit/Fill layout, config, clipboard,
                        audio jitter buffer, programmatic icon artwork (unit-tested on any OS)
 crates/deskbeam-win    Windows binary (DeskBeam.exe): Win32 tray, dark Fluent dialogs, layered HUD,
-                       clipboard listener, mDNS/WebSocket network, D3D11 + Media Foundation GPU
-                       decoder, WASAPI audio, viewer window, DPAPI storage, GitHub updater
+                       clipboard listener, mDNS + secure WebSocket network, D3D11 + Media Foundation
+                       GPU decoder, WASAPI audio, viewer window, Open PC host (host/: Desktop
+                       Duplication, hardware encoder, SendInput, WASAPI loopback), DPAPI storage,
+                       GitHub updater
 ```
 
 ```powershell
 cargo test --workspace
 cargo build --release --bin DeskBeam      # → target/release/DeskBeam.exe
+```
+
+A fake PC for testing a Mac implementation without Windows (macOS / Linux; pairs, answers `pc_start` with an Annex B file, a cursor and a 440 Hz tone, and prints the input it gets):
+
+```sh
+cargo run -p deskbeam-core --example fake_pc -- <mac-host> <port> <PAIRING-CODE|saved> --video clip.h264
 ```
 
 To regenerate the embedded multi-resolution icon (`crates/deskbeam-win/assets/DeskBeam.ico`) after editing `deskbeam_core::icon`:
