@@ -143,11 +143,20 @@ pub fn run() {
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    // An Open PC session: pc_stop to the Mac, then the session releases its keys and closes its sockets.
+    if with(|a| a.status == Status::Hosting).unwrap_or(false) {
+        with(|a| {
+            let _ = a.net.send(NetCmd::StopHost);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     if let Some(app) = APP.with(|a| a.borrow_mut().take()) {
         let App { rt, tray, .. } = app;
         drop(tray);
         rt.shutdown_timeout(std::time::Duration::from_secs(1));
     }
+    // Whatever happened above, no key or button stays held down by this process.
+    crate::host::input::release_all();
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
@@ -170,7 +179,7 @@ fn drain() {
 
 fn tray_state(s: Status) -> TrayState {
     match s {
-        Status::Streaming => TrayState::Streaming,
+        Status::Streaming | Status::Hosting => TrayState::Streaming,
         Status::Connected => TrayState::Connected,
         _ => TrayState::Disconnected,
     }
@@ -192,7 +201,7 @@ impl App {
 
     /// Clipboard sync is on and a Mac is authenticated.
     fn clipboard_live(&self) -> bool {
-        matches!(self.status, Status::Connected | Status::Streaming) && self.store.get().sync_clipboard
+        matches!(self.status, Status::Connected | Status::Streaming | Status::Hosting) && self.store.get().sync_clipboard
     }
 
     fn open_pair(&self) {
@@ -254,6 +263,9 @@ impl App {
                 }
                 tray::CMD_UPDATES => self.check_updates(true),
                 tray::CMD_QUIT => quit(),
+                tray::CMD_STOP_HOST => {
+                    let _ = self.net.send(NetCmd::StopHost);
+                }
                 _ => {}
             },
             UiEvent::TrayDoubleClick => {
@@ -270,7 +282,10 @@ impl App {
                 Some(BalloonAction::InstallUpdate(info)) => prompt_install(info),
                 None => {}
             },
-            UiEvent::SettingsSaved { monitor_changed, connection_changed } => {
+            UiEvent::SettingsSaved { monitor_changed, connection_changed, host_changed } => {
+                if host_changed {
+                    let _ = self.net.send(NetCmd::HostInfo);
+                }
                 if monitor_changed {
                     let _ = self.net.send(NetCmd::DisplayInfo);
                 }
@@ -364,8 +379,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TRAY => {
             match lparam.0 as u32 {
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    if let Some((status, fill)) = with(|a| (a.status_text.clone(), a.store.get().fill_mode)) {
-                        let cmd = tray::show_menu(hwnd, &status, fill);
+                    if let Some((status, fill, hosting)) = with(|a| (a.status_text.clone(), a.store.get().fill_mode, a.status == Status::Hosting)) {
+                        let cmd = tray::show_menu(hwnd, &status, fill, hosting);
                         if cmd != 0 {
                             ui::post(UiEvent::Menu(cmd));
                         }

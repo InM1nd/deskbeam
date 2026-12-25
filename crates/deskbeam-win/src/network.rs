@@ -1,6 +1,7 @@
 //! Discovery (mDNS + manual host + last known endpoints), the control channel (Protocol §2) and the
 //! video/audio/input channel (Protocol §3) plus its dedicated audio socket (Protocol §4) and the cursor shape /
-//! frame ack messages on it (Protocol §5). Every socket is a protocol v3 secure socket (`secure_ws`).
+//! frame ack messages on it (Protocol §5), and the start / stop of Open PC sessions (Protocol §6.1, the session
+//! itself is `host`). Every socket is a protocol v3 secure socket (`secure_ws`).
 //! Runs on the tokio runtime; reports to the UI via `ui::post`.
 
 use std::collections::{HashMap, HashSet};
@@ -11,15 +12,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use deskbeam_core::audio_ring::JitterBuffer;
 use deskbeam_core::endpoint::{self, format_host, Endpoint, Source};
 use deskbeam_core::frames::{self, AudioFrame, Frame, FORMAT_I16LE};
+use deskbeam_core::pc::PcStart;
 use deskbeam_core::protocol::{self, Codec, CursorMsg, HostInfo, Inbound, SERVICE_TYPE};
 use deskbeam_core::secure::{self, Message as Plain, Welcome};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::{interval_at, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 
 use crate::display;
+use crate::host;
 use crate::secure_ws::{connect_secure, ConnectError, Key, SecureRx, SecureTx};
 use crate::storage::{log, Store};
 use crate::ui::{self, Status, StreamInfo, UiEvent};
@@ -191,6 +194,10 @@ pub enum NetCmd {
     DisplayInfo,
     /// Local clipboard text for the Mac (only sent on an authenticated connection).
     Clipboard(String),
+    /// "Allow paired Macs to open this PC" changed: send host_info (and end a running session when turned off).
+    HostInfo,
+    /// Tray "Stop remote session".
+    StopHost,
 }
 
 /// What a Mac's media sockets authenticate with: the clientId and secret of its control connection.
@@ -239,6 +246,34 @@ struct Session {
 enum Flow {
     Continue,
     Exit,
+}
+
+/// A running Open PC session (Protocol §6).
+struct Hosting {
+    token: String,
+    /// Fired or dropped: the session stops.
+    stop: Option<oneshot::Sender<()>>,
+    done: tokio::task::JoinHandle<Result<(), host::Failure>>,
+    /// Whether the Mac still has to hear that the session ended (not after its own pc_stop / pc_error, nor
+    /// after ours).
+    notify_mac: bool,
+}
+
+/// Completes when the running session ends; never without one.
+async fn host_done(h: &mut Option<Hosting>) -> Result<Result<(), host::Failure>, tokio::task::JoinError> {
+    match h {
+        Some(h) => (&mut h.done).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stops a session and waits (bounded) until it released its keys and sockets.
+async fn end_host(h: Hosting) {
+    drop(h.stop);
+    if timeout(Duration::from_secs(5), h.done).await.is_err() {
+        log("network: Open PC session did not stop within 5 s");
+    }
+    host::input::release_all();
 }
 
 struct Control {
@@ -305,7 +340,8 @@ impl Control {
     }
 
     fn host_info(&self) -> HostInfo {
-        HostInfo::default()
+        // shortcut: secureDesktop stays false until the optional DeskBeam service exists.
+        HostInfo { available: self.store.get().allow_open_pc, secure_desktop: false }
     }
 
     async fn run(mut self) {
@@ -412,7 +448,7 @@ impl Control {
                 self.needs_pairing.clear();
                 self.prompted.clear();
             }
-            NetCmd::ViewerClosed | NetCmd::DisplayInfo | NetCmd::Clipboard(_) => {}
+            NetCmd::ViewerClosed | NetCmd::DisplayInfo | NetCmd::Clipboard(_) | NetCmd::HostInfo | NetCmd::StopHost => {}
         }
     }
 
@@ -486,6 +522,7 @@ impl Control {
         let mon = display::preferred(cfg.preferred_monitor.as_deref());
         let hello = protocol::hello_control(&self.client_name, crate::VERSION, mon.width, mon.height, mon.scale(), &self.codecs, self.host_info());
         let mut quit = false;
+        let mut hosting: Option<Hosting> = None;
         if let Err(e) = tx.send_json(&hello).await {
             self.last_error = Some(e);
         } else {
@@ -497,7 +534,12 @@ impl Control {
                     msg = rx.recv() => match msg {
                         Some(Ok(Plain::Json(text))) => {
                             if let Some(m) = Inbound::parse(&text) {
-                                if let Err(e) = self.on_message(&mut s, m) {
+                                let r = if m.kind.starts_with("pc_") {
+                                    self.pc_message(&mut s, m, &mut tx, &mut hosting).await
+                                } else {
+                                    self.on_message(&mut s, m)
+                                };
+                                if let Err(e) = r {
                                     self.last_error = Some(e);
                                     break;
                                 }
@@ -525,19 +567,41 @@ impl Control {
                         self.last_error = Some("timed out".into());
                         break;
                     }
+                    r = host_done(&mut hosting) => {
+                        let h = hosting.take().expect("host_done only completes with a session");
+                        host::input::release_all();
+                        let reply = match r {
+                            Ok(Ok(())) => h.notify_mac.then(protocol::pc_stop),
+                            Ok(Err(f)) => {
+                                log(&format!("network: Open PC failed: {f}"));
+                                h.notify_mac.then(|| protocol::pc_error(&h.token, f.reason, &f.message))
+                            }
+                            Err(_) => h.notify_mac.then(|| protocol::pc_error(&h.token, "internal", "The session ended unexpectedly.")),
+                        };
+                        self.host_ended(&s);
+                        if let Some(reply) = reply {
+                            if let Err(e) = tx.send_json(&reply).await {
+                                self.last_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
                     cmd = self.rx.recv() => match cmd {
                         None => {
                             quit = true;
                             break;
                         }
                         Some(c) => {
-                            if let Flow::Exit = self.session_cmd(c, &mut s, &mut tx).await {
+                            if let Flow::Exit = self.session_cmd(c, &mut s, &mut tx, &mut hosting).await {
                                 break;
                             }
                         }
                     },
                 }
             }
+        }
+        if let Some(h) = hosting.take() {
+            end_host(h).await; // losing control ends the session (§6.1)
         }
         tx.close().await;
 
@@ -624,6 +688,59 @@ impl Control {
         Ok(())
     }
 
+    /// Protocol §6.1 on the control channel.
+    async fn pc_message(&mut self, s: &mut Session, m: Inbound, tx: &mut SecureTx, hosting: &mut Option<Hosting>) -> Result<(), String> {
+        match m.kind.as_str() {
+            "pc_start" => {
+                // Only an authenticated control connection starts a session; without a token nobody can be answered.
+                let (true, Some(psk)) = (s.authed, s.psk) else { return Ok(()) };
+                let Some(start) = PcStart::from_inbound(&m) else { return Ok(()) };
+                if let Some(old) = hosting.take() {
+                    end_host(old).await; // the Mac starts over: the new pc_start replaces the old session
+                }
+                if !self.store.get().allow_open_pc {
+                    let msg = "Open PC is turned off in DeskBeam on this PC (Settings → Allow paired Macs to open this PC).";
+                    return tx.send_json(&protocol::pc_error(&start.session_token, "disabled", msg)).await;
+                }
+                log(&format!("network: pc_start from {} ({:?} up to {} fps, monitor {:?})", s.device_name, start.codecs, start.fps, start.monitor));
+                let token = start.session_token.clone();
+                let params = host::Params {
+                    host: s.host.clone(),
+                    port: s.target.port,
+                    auth: MediaAuth { client_id: self.store.get().client_id, device_id: s.device_id.clone(), psk },
+                    start,
+                    secure_desktop: false,
+                };
+                let (stop, stop_rx) = oneshot::channel();
+                let done = tokio::spawn(host::run(params, stop_rx));
+                *hosting = Some(Hosting { token, stop: Some(stop), done, notify_mac: true });
+                self.set_status(Status::Hosting, format!("{} is controlling this PC", s.device_name));
+            }
+            "pc_stop" | "pc_error" => {
+                if let Some(h) = hosting.as_mut() {
+                    if m.kind == "pc_error" && m.session_token.as_deref().is_some_and(|t| t != h.token) {
+                        return Ok(()); // about some other session
+                    }
+                    if let Some(msg) = m.message.as_deref().filter(|_| m.kind == "pc_error") {
+                        log(&format!("network: the Mac ended Open PC: {} ({msg})", m.reason.as_deref().unwrap_or("?")));
+                    }
+                    h.notify_mac = false;
+                    h.stop.take(); // host_done reports the end
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn host_ended(&mut self, s: &Session) {
+        if s.streaming {
+            self.set_status(Status::Streaming, format!("Streaming from {}", s.device_name));
+        } else {
+            self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
+        }
+    }
+
     fn enter_pairing_required(&mut self, target: &Endpoint, welcome: &Welcome) {
         self.needs_pairing.insert(target.key());
         let name = welcome.device_name.clone();
@@ -654,7 +771,7 @@ impl Control {
         self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
     }
 
-    async fn session_cmd(&mut self, cmd: NetCmd, s: &mut Session, tx: &mut SecureTx) -> Flow {
+    async fn session_cmd(&mut self, cmd: NetCmd, s: &mut Session, tx: &mut SecureTx, hosting: &mut Option<Hosting>) -> Flow {
         match cmd {
             NetCmd::Pair { host, port, code } => {
                 if s.target.same(&host, port) && s.authed && !s.pairing {
@@ -691,6 +808,23 @@ impl Control {
             NetCmd::Clipboard(text) => {
                 if s.authed && tx.send_json(&protocol::clipboard(&text)).await.is_err() {
                     return Flow::Exit;
+                }
+                Flow::Continue
+            }
+            NetCmd::HostInfo | NetCmd::StopHost => {
+                let info = self.host_info();
+                if s.authed && matches!(cmd, NetCmd::HostInfo) && tx.send_json(&protocol::host_info(info)).await.is_err() {
+                    return Flow::Exit;
+                }
+                // Stop asked for, or Open PC switched off: tell the Mac now, the session winds down in host_done.
+                if let Some(h) = hosting.as_mut().filter(|_| matches!(cmd, NetCmd::StopHost) || !info.available) {
+                    if h.notify_mac {
+                        h.notify_mac = false;
+                        if tx.send_json(&protocol::pc_stop()).await.is_err() {
+                            return Flow::Exit;
+                        }
+                    }
+                    h.stop.take();
                 }
                 Flow::Continue
             }

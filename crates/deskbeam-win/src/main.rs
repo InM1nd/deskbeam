@@ -12,6 +12,8 @@ mod dialogs;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod host;
+#[cfg(windows)]
 mod hud;
 #[cfg(windows)]
 mod network;
@@ -51,6 +53,20 @@ fn main() {
     unsafe {
         // Before any window exists (the manifest says the same; this covers a stripped manifest).
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Headless diagnostics: no window, no single-instance lock, nothing saved (see host::selftest).
+        if std::env::args().nth(1).as_deref() == Some("--selftest-host") {
+            use windows::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
+            // A GUI-subsystem exe has no console: borrow the parent's, unless stdout is already redirected.
+            if GetStdHandle(STD_OUTPUT_HANDLE).map_or(true, |h| h.is_invalid() || h.0.is_null()) {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            let code = host::selftest::run();
+            let _ = MFShutdown();
+            std::process::exit(code);
+        }
 
         let Ok(mutex) = CreateMutexW(None, true, w!("Local\\DeskBeam_SingleInstance")) else { return };
         if GetLastError() == ERROR_ALREADY_EXISTS {

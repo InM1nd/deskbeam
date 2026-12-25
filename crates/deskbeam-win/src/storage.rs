@@ -162,9 +162,20 @@ pub fn refresh_autostart() {
 
 // ------------------------------------------------------------------ diagnostics log: %LOCALAPPDATA%\DeskBeam\deskbeam.log
 
+static TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Headless modes (`--selftest-host`): log lines go to stderr, and deskbeam.log is never touched.
+pub fn log_to_stderr() {
+    TO_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Appends one line (the file is reset once it passes 1 MB). There is no console window to print to.
 pub fn log(msg: &str) {
     use std::io::Write;
+    if TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("log: {msg}");
+        return;
+    }
     let path = data_dir().join("deskbeam.log");
     if std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);

@@ -20,6 +20,7 @@ pub const CMD_SETTINGS: u32 = 102;
 pub const CMD_FILL: u32 = 103;
 pub const CMD_UPDATES: u32 = 104;
 pub const CMD_QUIT: u32 = 105;
+pub const CMD_STOP_HOST: u32 = 106;
 
 fn copy_wide(dst: &mut [u16], text: &str) {
     let w: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
@@ -140,11 +141,14 @@ impl Drop for Tray {
 }
 
 /// Shows the context menu at the cursor and returns the chosen command (0 = dismissed). Modal: call it
-/// outside every state borrow.
-pub fn show_menu(hwnd: HWND, status: &str, fill: bool) -> u32 {
+/// outside every state borrow. `hosting`: a Mac controls this PC, offer to stop that first.
+pub fn show_menu(hwnd: HWND, status: &str, fill: bool, hosting: bool) -> u32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, &HSTRING::from(status));
+        if hosting {
+            let _ = AppendMenuW(menu, MF_STRING, CMD_STOP_HOST as usize, &HSTRING::from("Stop remote session"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_PAIR as usize, &HSTRING::from("Pair with Mac…"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, &HSTRING::from("Settings…"));

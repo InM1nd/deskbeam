@@ -43,6 +43,8 @@ pub enum Status {
     Streaming,
     /// The Mac runs a Cyclop without protocol v3.
     Outdated,
+    /// A Mac controls this PC (Open PC).
+    Hosting,
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +79,7 @@ pub enum UiEvent {
     Menu(u32),
     TrayDoubleClick,
     BalloonClicked,
-    SettingsSaved { monitor_changed: bool, connection_changed: bool },
+    SettingsSaved { monitor_changed: bool, connection_changed: bool, host_changed: bool },
     CheckForUpdates { interactive: bool },
     UpdateChecked { interactive: bool, result: Result<Option<UpdateInfo>, String> },
     /// The user agreed to install this update: download + verify it.

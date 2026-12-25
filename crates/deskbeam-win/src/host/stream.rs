@@ -1,0 +1,297 @@
+//! The capture → convert → encode loop on its own thread, for one Open PC session. It owns the D3D11 device,
+//! the duplication and the encoder, rebuilds them when the desktop changes under it (mode change, desktop switch,
+//! another monitor), and emits `pc_config`, cursor messages and video frames in the order they must be sent.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use deskbeam_core::cursor;
+use deskbeam_core::frames;
+use deskbeam_core::layout::Rect;
+use deskbeam_core::pc::{self, Pacer, PcStart};
+use deskbeam_core::protocol::{self, Codec, CursorImage, PcConfig};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::capture::{self, Converter, Device, Duplication, Next, Output, Pointer};
+use super::encode::{Encoded, Encoder, Sink};
+use crate::storage::log;
+
+/// Why a session could not start or had to end (`pc_error.reason`, Protocol §6.1).
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(reason: &'static str, message: impl Into<String>) -> Failure {
+        Failure { reason, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.message)
+    }
+}
+
+/// For the `pc_video` writer, in send order.
+pub enum Out {
+    Config(String),
+    Cursor(String),
+    /// A complete §3 video frame (header + Annex B).
+    Frame(Vec<u8>),
+    Failed(Failure),
+}
+
+pub enum Cmd {
+    Keyframe,
+    Monitor(String),
+}
+
+/// State shared with the session's other parts.
+pub struct Shared {
+    /// Frames handed to the writer and not yet on the socket (latest frame wins, Protocol §6.2.2).
+    pub outstanding: AtomicU32,
+    /// The captured monitor in desktop coordinates, for input mapping.
+    pub monitor: Arc<Mutex<Rect>>,
+}
+
+/// A locked / secure desktop that does not come back within this long ends the session.
+const LOCKED_LIMIT: Duration = Duration::from_secs(60);
+/// Rebuilds in a row that fail for other reasons before the session gives up.
+const MAX_RETRIES: u32 = 5;
+
+struct Pipeline {
+    output: Output,
+    dupl: Duplication,
+    conv: Converter,
+    // Dropped last: joining its event thread flushes every frame it still had into the channel.
+    enc: Encoder,
+    _dev: Device,
+    config: PcConfig,
+}
+
+/// Device on the output's adapter, duplication, converter and the first encoder the Mac can decode.
+fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, sink: &Sink) -> Result<Pipeline, Failure> {
+    let list = capture::outputs().map_err(|e| Failure::new("capture_failed", format!("Listing displays failed: {e}")))?;
+    let output = capture::pick(&list, want).ok_or_else(|| Failure::new("capture_failed", "No display is attached."))?.clone();
+    let dev = capture::device_on(&output.adapter).map_err(|e| Failure::new("capture_failed", format!("Direct3D 11 on {} failed: {e}", output.adapter_name)))?;
+    let dupl = Duplication::new(&dev, &output).map_err(|e| {
+        if capture::is_denied(&e) {
+            Failure::new("locked", "The PC is locked or shows a secure screen (sign-in, UAC prompt).")
+        } else {
+            Failure::new("capture_failed", format!("Desktop Duplication of {} failed: {e}", output.id))
+        }
+    })?;
+    let (w, h) = pc::encode_size(output.rect.width().max(2) as u32, output.rect.height().max(2) as u32);
+    let fps = start.fps.min(capture::refresh_hz(&output.id)).max(1);
+    let conv = Converter::new(&dev, &dupl, w, h, fps).map_err(|e| Failure::new("capture_failed", format!("Colour conversion failed: {e}")))?;
+
+    let mut enc = None;
+    for &codec in &start.codecs {
+        match Encoder::open(codec, &dev, output.luid, w, h, fps, sink.clone()) {
+            Ok(e) => {
+                enc = Some(e);
+                break;
+            }
+            Err(e) => log(&format!("host: no hardware {} encoder: {e}", codec.as_str())),
+        }
+    }
+    if enc.is_none() && start.codecs.contains(&Codec::H264) {
+        enc = Encoder::open_software(&dev, w, h, fps, sink.clone()).inspect_err(|e| log(&format!("host: software H.264 failed: {e}"))).ok();
+    }
+    let enc = enc.ok_or_else(|| Failure::new("no_encoder", format!("No working encoder for {:?} on {}.", start.codecs, output.adapter_name)))?;
+    log(&format!("host: {} {w}x{h}@{fps} {} on {} ({}, {} kbit/s)", output.id, enc.codec.as_str(), output.adapter_name, enc.name, enc.bitrate / 1000));
+    let config = PcConfig {
+        codec: enc.codec,
+        width: w,
+        height: h,
+        fps,
+        monitor: output.id.clone(),
+        monitors: capture::monitors(&list),
+        secure_desktop,
+    };
+    Ok(Pipeline { output, dupl, conv, enc, _dev: dev, config })
+}
+
+/// Cursor messages for §5.1: the bitmap goes with the first use of each hash on this socket only.
+#[derive(Default)]
+struct Cursor {
+    sent: HashSet<String>,
+    shape: Option<(String, CursorImage)>,
+    visible: bool,
+    last: Option<String>,
+}
+
+impl Cursor {
+    fn update(&mut self, p: Pointer) -> Option<String> {
+        match p {
+            Pointer::Visible(v) => self.visible = v,
+            Pointer::Shape(img) => {
+                self.shape = Some((cursor::hash(&img), img));
+                self.visible = true; // DXGI sends shapes for a pointer on this output
+            }
+        }
+        let msg = match (&self.shape, self.visible) {
+            (Some((hash, img)), true) => protocol::cursor(true, hash, (!self.sent.contains(hash)).then_some(img)),
+            (_, false) => protocol::cursor(false, "", None),
+            (None, true) => return None,
+        };
+        if let (Some((hash, _)), true) = (&self.shape, self.visible) {
+            self.sent.insert(hash.clone());
+        }
+        // Only changes go out (the same shape and visibility again is nothing new).
+        let key = match (&self.shape, self.visible) {
+            (Some((h, _)), true) => h.clone(),
+            _ => String::new(),
+        };
+        (self.last.as_ref() != Some(&key)).then(|| {
+            self.last = Some(key);
+            msg
+        })
+    }
+}
+
+fn micros(epoch: Instant) -> u64 {
+    epoch.elapsed().as_micros() as u64
+}
+
+/// Runs until `cmds` is disconnected, the writer is gone, or the session fails (then `Out::Failed` is the last
+/// message).
+pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
+    let sink: Sink = {
+        let (out, shared) = (out.clone(), shared.clone());
+        let seq = AtomicU32::new(0);
+        Arc::new(move |e: Encoded| {
+            let n = seq.fetch_add(1, Ordering::Relaxed);
+            shared.outstanding.fetch_add(1, Ordering::AcqRel);
+            if out.send(Out::Frame(frames::build_video(e.key, e.ts_us, n, &e.data))).is_err() {
+                shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+            }
+        })
+    };
+    let mut want = start.monitor.clone();
+    let mut sent_config: Option<PcConfig> = None;
+    let mut cursor = Cursor::default();
+    let mut retries = 0u32;
+    let mut denied_since: Option<Instant> = None;
+
+    'rebuild: loop {
+        let mut p = match open(want.as_deref(), &start, secure_desktop, &sink) {
+            Ok(p) => p,
+            Err(f) => {
+                // At the start there is no session yet: report right away. Later the desktop may come back (the
+                // secure desktop closes, a mode change settles): retry for a while first.
+                let give_up = sent_config.is_none()
+                    || if f.reason == "locked" {
+                        denied_since.get_or_insert_with(Instant::now).elapsed() > LOCKED_LIMIT
+                    } else {
+                        retries += 1;
+                        retries > MAX_RETRIES
+                    };
+                if give_up {
+                    let _ = out.send(Out::Failed(f));
+                    return;
+                }
+                match cmds.recv_timeout(Duration::from_millis(250 * retries.max(1) as u64)) {
+                    Ok(Cmd::Monitor(id)) => want = Some(id),
+                    Ok(Cmd::Keyframe) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+        };
+        (retries, denied_since) = (0, None);
+        *shared.monitor.lock().unwrap() = p.output.rect;
+        if sent_config.as_ref() != Some(&p.config) {
+            if out.send(Out::Config(p.config.to_json())).is_err() {
+                return;
+            }
+            sent_config = Some(p.config.clone());
+        }
+        let mut pacer = Pacer::new(p.config.fps);
+        pacer.keyframe();
+        let mut pointer = Vec::new();
+
+        loop {
+            loop {
+                match cmds.try_recv() {
+                    Ok(Cmd::Keyframe) => pacer.keyframe(),
+                    Ok(Cmd::Monitor(id)) => {
+                        if !id.eq_ignore_ascii_case(&p.output.id) && p.config.monitors.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
+                            want = Some(id);
+                            continue 'rebuild;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if out.is_closed() {
+                return;
+            }
+            if p.enc.failed() {
+                log("host: encoder failed, rebuilding");
+                retries += 1;
+                continue 'rebuild;
+            }
+            let can = p.enc.ready() && shared.outstanding.load(Ordering::Acquire) < pc::MAX_OUTSTANDING;
+            let timeout_ms = match pacer.wait_us(micros(epoch)) {
+                Some(0) if can => 0,
+                Some(0) => 2, // due, but the socket or the encoder is behind: look again shortly
+                Some(us) => us.div_ceil(1000).min(100) as u32,
+                None => 100,
+            };
+            match p.dupl.next(timeout_ms, &mut pointer) {
+                Ok(Next::Frame) => pacer.captured(),
+                Ok(Next::Idle) => {}
+                Ok(Next::Lost) => continue 'rebuild,
+                Err(e) => {
+                    log(&format!("host: capture: {e}"));
+                    retries += 1;
+                    continue 'rebuild;
+                }
+            }
+            for ptr in pointer.drain(..) {
+                if let Some(msg) = cursor.update(ptr) {
+                    let _ = out.send(Out::Cursor(msg));
+                }
+            }
+            let now = micros(epoch);
+            if pacer.should_encode(now, shared.outstanding.load(Ordering::Acquire)) && p.enc.ready() {
+                let key = pacer.encoded(now);
+                if let Err(e) = p.conv.convert().and_then(|nv12| p.enc.encode(&nv12, now, key)) {
+                    log(&format!("host: encode: {e}"));
+                    retries += 1;
+                    continue 'rebuild;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(seed: u8) -> CursorImage {
+        CursorImage { width: 1, height: 1, hot_x: 0, hot_y: 0, rgba: vec![seed, 0, 0, 255] }
+    }
+
+    #[test]
+    fn cursor_sends_bitmap_once_and_only_changes() {
+        let mut c = Cursor::default();
+        let a = c.update(Pointer::Shape(img(1))).unwrap();
+        assert!(a.contains("rgba"));
+        assert!(c.update(Pointer::Visible(true)).is_none());
+        assert_eq!(c.update(Pointer::Visible(false)).unwrap(), r#"{"type":"cursor","visible":false}"#);
+        let again = c.update(Pointer::Visible(true)).unwrap();
+        assert!(!again.contains("rgba") && again.contains("hash"));
+        assert!(c.update(Pointer::Shape(img(2))).unwrap().contains("rgba"));
+        assert!(!c.update(Pointer::Shape(img(1))).unwrap().contains("rgba"));
+    }
+}

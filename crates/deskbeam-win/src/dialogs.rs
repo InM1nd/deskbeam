@@ -50,6 +50,7 @@ const ID_MANUAL: i32 = 26;
 const ID_CLIPBOARD: i32 = 27;
 const ID_UPDATES: i32 = 29;
 const ID_PAIR_MAC: i32 = 30;
+const ID_OPEN_PC: i32 = 32;
 const ID_HEADLINE: i32 = 31;
 const ID_FORGET: i32 = 100; // + paired Mac index
 const ID_MAC_ROW: i32 = 200; // + paired Mac index
@@ -713,7 +714,7 @@ struct SettingsDialog {
 
 fn status_color(status: Status) -> Rgb {
     match status {
-        Status::Streaming => palette::ACCENT,
+        Status::Streaming | Status::Hosting => palette::ACCENT,
         Status::Connected => palette::GREEN,
         Status::PairingRequired | Status::Outdated => AMBER,
         Status::Searching | Status::Connecting => palette::MUTED,
@@ -730,7 +731,7 @@ pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codec
     let cfg = store.get();
     // ponytail: the window grows with the number of paired Macs; a scroll view if anyone ever pairs a dozen.
     let rows = cfg.paired_macs.len().clamp(1, 8) as f32;
-    let paired_y = 354.0;
+    let paired_y = 398.0;
     let paired_h = 38.0 + rows * 40.0 + 74.0;
     let footer_y = paired_y + paired_h + 16.0;
     let Some(mut f) = Form::new("DeskBeam Settings", 720.0, footer_y + 36.0 + 20.0) else { return };
@@ -743,7 +744,7 @@ pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codec
     f.button(ID_UPDATES, false, "Check updates", 572.0, 46.0, 112.0, 34.0, palette::CARD);
 
     // Display card
-    f.card(20.0, 116.0, 334.0, 226.0);
+    f.card(20.0, 116.0, 334.0, 270.0);
     f.label(0, 36.0, 130.0, 300.0, 16.0, "DISPLAY", Text::Caption, palette::MUTED);
     let monitor = f.combo(ID_MONITOR, 36.0, 154.0, 302.0);
     let monitors = display::monitors();
@@ -761,12 +762,13 @@ pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codec
     f.toggle(ID_FILL, "Fill screen by default", "Crop instead of black bars (Fit)", cfg.fill_mode, 28.0, 250.0, 318.0);
 
     // Features card
-    f.card(366.0, 116.0, 334.0, 226.0);
+    f.card(366.0, 116.0, 334.0, 270.0);
     f.label(0, 382.0, 130.0, 300.0, 16.0, "FEATURES", Text::Caption, palette::MUTED);
     f.toggle(ID_SWAP, "Swap Ctrl ↔ Cmd", "Ctrl+C acts as Cmd+C on the Mac", cfg.swap_ctrl_cmd, 374.0, 150.0, 318.0);
     f.toggle(ID_CLIPBOARD, "Sync clipboard", "Share copied text Mac ↔ Windows", cfg.sync_clipboard, 374.0, 194.0, 318.0);
     f.toggle(ID_AUTOSTART, "Start with Windows", "Wait quietly in the tray", storage::autostart_enabled(), 374.0, 238.0, 318.0);
     f.toggle(ID_AUTOUPDATE, "Check for updates", "Automatically, from GitHub Releases", cfg.auto_update_check, 374.0, 282.0, 318.0);
+    f.toggle(ID_OPEN_PC, "Allow paired Macs to open this PC", "Screen, sound and input (Open PC)", cfg.allow_open_pc, 374.0, 326.0, 318.0);
 
     // Paired Macs card
     f.card(20.0, paired_y, 680.0, paired_h);
@@ -858,8 +860,9 @@ impl SettingsDialog {
         let removed: Vec<String> = self.paired.iter().zip(&self.removed).filter(|(_, r)| **r).map(|((id, _), _)| id.clone()).collect();
         let connection_changed = manual != before.manual_host || !removed.is_empty();
         let f = &self.form;
-        let (fullscreen, fill, swap, clip, autoupdate) =
-            (f.is_on(ID_FULLSCREEN), f.is_on(ID_FILL), f.is_on(ID_SWAP), f.is_on(ID_CLIPBOARD), f.is_on(ID_AUTOUPDATE));
+        let (fullscreen, fill, swap, clip, autoupdate, open_pc) =
+            (f.is_on(ID_FULLSCREEN), f.is_on(ID_FILL), f.is_on(ID_SWAP), f.is_on(ID_CLIPBOARD), f.is_on(ID_AUTOUPDATE), f.is_on(ID_OPEN_PC));
+        let host_changed = open_pc != before.allow_open_pc;
         self.store.update(|c| {
             c.preferred_monitor = device;
             c.start_fullscreen = fullscreen;
@@ -867,11 +870,12 @@ impl SettingsDialog {
             c.swap_ctrl_cmd = swap;
             c.sync_clipboard = clip;
             c.auto_update_check = autoupdate;
+            c.allow_open_pc = open_pc;
             c.manual_host = manual;
             c.paired_macs.retain(|m| !removed.iter().any(|r| r.eq_ignore_ascii_case(&m.device_id)));
         });
         storage::set_autostart(f.is_on(ID_AUTOSTART));
-        ui::post(UiEvent::SettingsSaved { monitor_changed, connection_changed });
+        ui::post(UiEvent::SettingsSaved { monitor_changed, connection_changed, host_changed });
         Ok(())
     }
 }

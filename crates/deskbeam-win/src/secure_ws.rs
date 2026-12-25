@@ -72,6 +72,12 @@ impl SecureTx {
         self.sink.send(Message::Binary(frame)).await.map_err(|e| e.to_string())
     }
 
+    /// One media message (Protocol §1.3 kind 1): a §3 video or audio frame.
+    pub async fn send_media(&mut self, data: &[u8]) -> Result<(), String> {
+        let frame = self.sealer.seal_media(data).map_err(|e| e.to_string())?;
+        self.sink.send(Message::Binary(frame)).await.map_err(|e| e.to_string())
+    }
+
     pub async fn close(&mut self) {
         let _ = self.sink.close().await;
     }
