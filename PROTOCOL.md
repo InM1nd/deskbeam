@@ -1,110 +1,98 @@
-# DeskBeam Wire Protocol v2 (Backwards-Compatible with v1)
+# DeskBeam Wire Protocol v3
 
-DeskBeam connects a macOS sender (e.g., integrated inside Cyclop) to a lightweight Windows tray receiver over LAN (or Tailscale) for 1-click low-latency screen sharing, extended virtual display, system audio, and remote mouse/keyboard control.
+Two directions over one trust relationship between a Mac (Cyclop) and a Windows PC (DeskBeam):
 
-## 1. Discovery & Transport
+- **Share Mac** (sections 3–5, unchanged messages from v2.3): the Mac's screen and sound on the PC, the PC's input on the Mac.
+- **Open PC** (section 6, new): the PC's screen and sound on the Mac, the Mac's input on the PC.
 
-- **Bonjour / mDNS service type:** `_deskbeam._tcp` (domain `local.`)
-- **TXT record keys:**
-  - `v=1` (kept `v=1` for discovery compatibility across v1/v2)
-  - `name=<Mac display name>`
-  - `id=<12-char lowercase hex Mac device ID>`
-- **Default port:** `57820` (falls back to OS-assigned port if busy).
-- **Single WebSocket server:** `ws://<mac-host>:<port>/` with `TCP_NODELAY` enabled (`serviceClass = .interactiveVideo` on macOS).
-  - All connections are initiated **from Windows → Mac** (no Windows Firewall inbound rules).
-  - First JSON text frame determines the connection role: `"control"`, `"video"`, or `"audio"`.
+Every TCP connection is opened **from Windows to the Mac**, in both directions. v3 is **not** wire compatible with
+v1/v2, on purpose: v2 never authenticated the Mac to the PC and sent everything, the pairing secret included, in clear
+text. There is no fallback to v2, so an attacker cannot force one. v2 pairings are discarded; pair again.
+
+## 1. Discovery & Secure Transport
+
+Bonjour `_deskbeam._tcp`, TXT `v=3`, `name`, `id` (12 lowercase hex). Default port `57820`. WebSocket, `TCP_NODELAY`.
+
+### 1.1 Opening (every socket, any role) — WebSocket **text** frames, in clear
+
+1. Windows → Mac `{"type":"hello","v":3}`
+2. Mac → Windows `{"type":"welcome","v":3,"deviceId":"<12 hex>","deviceName":"...","pairingActive":false}`
+3. Windows → Mac `{"type":"noise","clientId":"<uuid>","pairing":false,"msg":"<base64 noise message 1>"}`
+4. Mac → Windows `{"type":"noise","msg":"<base64 noise message 2>"}`
+   or `{"type":"noise_error","reason":"unknown_client"|"pairing_inactive"|"bad_key"}` and close.
+
+Nothing in these frames is trusted. `noise_error` may prompt the user to pair; it must never delete a stored secret.
+A peer that does not speak v3 (the Mac answers `challenge`, or Windows' `hello` has no `"v":3`) is not talked to; the
+user is told which side to update. The opening has a 10 s deadline on both sides.
+
+### 1.2 Noise
+
+`Noise_NNpsk0_25519_ChaChaPoly_SHA256`, Windows is the initiator, both handshake payloads empty.
+
+- Prologue: UTF-8 `DeskBeam/3|<deviceId>|<clientId>|<0 or 1>` (`1` when `pairing` is true).
+- PSK, paired: the 32 bytes the hex `sharedSecret` decodes to.
+- PSK, pairing: `HKDF-SHA256(ikm = UTF8(code), salt = UTF8("DeskBeam/3 pairing"), info = "", 32 bytes)`, `code` being
+  the 12 characters without separators, upper case.
+- NNpsk0's first message can be replayed. The Mac therefore treats the connection as authenticated — takes over the
+  control slot, spends the pairing code, binds a media socket — only after the first **transport** message decrypts.
+
+### 1.3 Transport — WebSocket **binary** frames only
+
+One DeskBeam message is one WebSocket binary frame: Noise transport messages back to back, each 65535 bytes of
+ciphertext (65519 of plaintext) except the last, which is shorter or equal. Counters are Noise's implicit ones, per
+direction, never reset. The concatenated plaintext is:
+
+| Offset | Size | Meaning |
+|---|---|---|
+| 0 | 1 | kind: `0` = UTF-8 JSON, `1` = media (section 3 header + payload) |
+| 1 | 4 | `uint32 BE` payload length; must equal exactly what follows |
+| 5 | N | payload |
+
+Any decryption failure, bad length, unknown kind, or text frame after the opening closes the connection. A message is
+at most 16 MiB of plaintext (Mac → Windows and Windows → Mac media); the receiver enforces it before decrypting.
+
+### 1.4 Test vectors
+
+psk `000102…1f`, prologue `DeskBeam/3|a1b2c3d4e5f6|11111111-2222-3333-4444-555555555555|0`, initiator ephemeral
+private key 32 × `11`, responder 32 × `22`; transport plaintexts are the JSON message `{"type":"ping"}`:
+
+```
+msg1 7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13dbc910b9662e97085a33828df602684a
+msg2 0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f207a69bb22fb0fa939ed1d5a88251d1dff
+hash 535530bb03736507e468831115d58afcbab94f9f43ebcbc6b242beb016cf14ca
+initiator→responder #0 082d88d4422c972b41e7ffa77a56d77d7f890c1ebfc234771b03855f71206e60ee72113b
+initiator→responder #1 43193a2b0ae5e77819c74a5b69d8d2e2d5c432084069c68a59bb3728b693d0872b44095f
+responder→initiator #0 d94a3bf4886ea966885372e550e4ba45157b6c3f4fe148f10c641a521a9c152ed4cdd441
+responder→initiator #1 471127a18eead68652092e30c276cd164106af634f8e9c41e2cd748b3f48a02d0973ab82
+pairing psk for code K7QM2XWPD4NR 54b8858a6d5781aa99adaf4b156d3bc5e6ced76ba960074591231a0515181179
+```
 
 ## 2. Control Channel (`role: "control"`)
 
-1. Windows connects to `ws://<mac-host>:<port>/` and sends:
-   ```json
-   {
-     "type": "hello",
-     "role": "control",
-     "clientId": "<persistent-uuid>",
-     "clientName": "<DESKTOP-NAME>",
-     "version": "1.0.0",
-     "screenWidth": 2560,
-     "screenHeight": 1440,
-     "devicePixelRatio": 1.0,
-     "codecs": ["hevc", "h264"]
-   }
-   ```
-   - `screenWidth` and `screenHeight` MUST be the target monitor's **true physical pixels** (e.g. `2560x1440`, `1920x1080`, `3840x2160`), NOT DPI-scaled logical units.
-   - `codecs` (optional): supported decoders in preference order (`"hevc10"`, `"hevc"`, `"h264"`). If omitted, Mac defaults to `"h264"`. `"hevc10"` means HEVC Main 10-bit (4:2:0 P010 output).
-2. Mac replies with a challenge:
-   ```json
-   {
-     "type": "challenge",
-     "nonce": "<64-char-hex-32-random-bytes>",
-     "deviceId": "<12-char-hex>",
-     "deviceName": "<MacBook Name>",
-     "pairingActive": true
-   }
-   ```
-3. **Authentication (already paired):**
-   - `hmac = HMAC-SHA256(key = UTF8(sharedSecret), message = UTF8(nonce))` (lowercase hex).
-   - Windows sends `{"type":"auth","hmac":"...","clientId":"...","clientName":"..."}`.
-   - Mac replies `{"type":"auth_ok","deviceId":"...","deviceName":"..."}` or `{"type":"auth_required","pairingActive":true|false}`.
-4. **First-time Pairing (6-digit code):**
-   - Windows sends `{"type":"pair","code":"482913","clientId":"...","clientName":"..."}`.
-   - Mac replies `{"type":"pair_ok","sharedSecret":"<64-hex>","deviceId":"...","deviceName":"..."}` or `{"type":"pair_error","reason":"..."}`.
-5. **Keepalive:**
-   - Windows sends `{"type":"ping","ts":1700000000000}` every 5s; Mac replies `{"type":"pong","ts":1700000000000}`.
-6. **Display Info Update (Windows → Mac):**
-   ```json
-   {
-     "type": "display_info",
-     "width": 2560,
-     "height": 1440,
-     "devicePixelRatio": 1.0
-   }
-   ```
-7. **Stream Control:**
-   - **Mac → Windows (Start):**
-     ```json
-     {
-       "type": "stream_start",
-       "sessionToken": "<32-char-hex>",
-       "wsPort": 57820,
-       "mode": "mirror",
-       "codec": "h264",
-       "fps": 60,
-       "width": 2560,
-       "height": 1440,
-       "audio": true,
-       "control": true
-     }
-     ```
-     - `mode`: `"mirror"` or `"extend"` (virtual second display matching Windows monitor resolution).
-     - `audio`: boolean (whether Mac is streaming system audio).
-     - `control`: boolean (whether Mac accepts remote mouse/keyboard input).
-   - **Mac → Windows (Live Options Update mid-stream):**
-     ```json
-     {
-       "type": "stream_options",
-       "audio": true,
-       "control": false
-     }
-     ```
-   - **Mac → Windows (Stop):**
-     ```json
-     { "type": "stream_stop" }
-     ```
-   - **Windows → Mac (User closed viewer):**
-     ```json
-     { "type": "viewer_closed" }
-     ```
-8. **Shared Clipboard Sync (Bidirectional on Control Channel, optional):**
-   - Either peer may send plain UTF-8 text (up to 256 KiB) when its local clipboard text changes and clipboard sync is enabled:
-     ```json
-     { "type": "clipboard", "text": "hello from Mac" }
-     ```
-   - Receivers MUST compare against their last sent/received text to prevent feedback loops.
+The first transport message on any socket is its `hello`:
 
-## 3. Video + Audio + Input Channel (`role: "video"`)
+```json
+{"type":"hello","role":"control","clientName":"DESKTOP","version":"2.0.0","screenWidth":2560,"screenHeight":1440,
+ "devicePixelRatio":1.0,"codecs":["hevc10","hevc","h264"],"host":{"available":true,"secureDesktop":false}}
+```
 
-1. Windows WebView2 viewer connects to `ws://<mac-host>:<wsPort>/` and sends:
+- `codecs`: what the PC decodes (Share Mac), as in v2.3.
+- `host.available`: the PC allows Open PC. `host.secureDesktop`: the DeskBeam service is installed, so UAC prompts, the
+  lock screen and elevated windows are shown and controllable. Changes are sent as `{"type":"host_info","available":…,"secureDesktop":…}`.
+- Mac replies `{"type":"auth_ok","deviceId":…,"deviceName":…}`; on a **pairing** connection instead
+  `{"type":"pair_ok","sharedSecret":"<64 hex, fresh random>","deviceId":…,"deviceName":…}`, once. Windows stores the
+  secret and keeps using the connection. Pairing is only accepted on the control role.
+
+**Pairing code:** 12 characters from `23456789ABCDEFGHJKMNPQRSTVWXYZ` (no 0 O 1 I L U), about 59 bits, shown as
+`K7QM-2XWP-D4NR`. Valid five minutes, one success or five failures. It must be this long: an attacker who sees message 1
+can test guesses offline. Input ignores case, spaces and dashes.
+
+Unchanged from v2.3, now inside the secure transport: `ping`/`pong`, `display_info`, `stream_start`, `stream_options`,
+`stream_stop`, `viewer_closed`, `clipboard`.
+
+## 3. Share Mac: Video + Input Channel (`role: "video"`)
+
+1. Windows opens a secure socket (section 1) to the host of its control connection, port `wsPort`, and sends as `hello`:
    ```json
    {
      "type": "hello",
@@ -217,3 +205,47 @@ To eliminate TCP head-of-line blocking behind large video keyframes, v1.2+ recei
      { "type": "frame_ack", "seq": 12345 }
      ```
    - Mac uses acknowledged `seq` numbers to drive VideoToolbox Long-Term Reference (LTR) refreshes instead of 2 MB IDR keyframes when recovering from drops.
+
+Media sockets (`video`, `audio`, `pc_video`, `pc_audio`) are accepted only when their Noise `clientId` is the control
+connection's and `sessionToken` matches the live session. Binary frames of section 3 travel as kind `1`.
+
+## 6. Open PC
+
+At most one session in either direction at a time: starting one while the other runs is refused by the Mac.
+
+### 6.1 Start and stop (control channel)
+
+- Mac → Windows
+  `{"type":"pc_start","sessionToken":"<32 hex>","wsPort":57820,"codecs":["hevc","h264"],"fps":60,"audio":true,"monitor":null}`
+  - `codecs`: what the Mac decodes, best first. `fps`: upper limit, 60 or 120. `monitor`: an id from `pc_config`, or
+    `null` for the PC's preferred/primary one.
+- Windows opens `pc_video` and, always, `pc_audio`; or refuses with
+  `{"type":"pc_error","sessionToken":"…","reason":"disabled"|"no_encoder"|"capture_failed"|"locked"|"internal","message":"<English detail>"}`.
+  `pc_error` may also arrive mid-session and ends it.
+- Either side ends with `{"type":"pc_stop"}`. Closing `pc_video`, or losing control, ends it too. Windows then releases
+  every key and button it holds down.
+
+### 6.2 `role: "pc_video"`
+
+1. Windows → Mac `{"type":"hello","role":"pc_video","sessionToken":"…"}`, then, first and again whenever any of it changes:
+   ```json
+   {"type":"pc_config","codecType":"hevc","width":2560,"height":1440,"fps":60,"monitor":"\\\\.\\DISPLAY1",
+    "monitors":[{"id":"\\\\.\\DISPLAY1","name":"1. DISPLAY1","width":2560,"height":1440,"primary":true}],"secureDesktop":false}
+   ```
+   The next media frame after a `pc_config` is a keyframe. `codecType`: `"hevc"` or `"h264"`.
+2. Windows → Mac media, kind `1`: the 13-byte video header of section 3 + Annex B. Keyframes carry their parameter sets.
+   One access unit per message, no B-frames, limited-range BT.709 4:2:0 8-bit. Windows drops frames **before** encoding
+   when the socket is behind, never after, so the reference chain never breaks. When nothing changes on screen nothing
+   is sent.
+3. Windows → Mac `cursor`, exactly as section 5.1 (`visible:false` when hidden). The pointer is never in the picture.
+4. Mac → Windows `input`, exactly as section 5 of the Share Mac channel (section 3, item 5), coordinates relative to the
+   current monitor. `code` is the PC key to press: the Mac has already turned Command into Control. Wheel deltas: `120`
+   is one notch, fractions of it are normal. `key_down` with `repeat:true` repeats.
+5. Mac → Windows `{"type":"request_keyframe"}`,
+   `{"type":"pc_options","monitor":"\\\\.\\DISPLAY2","audio":true}` (either field optional), and
+   `{"type":"release_all"}` when the Mac window loses focus: release all keys and buttons.
+
+### 6.3 `role: "pc_audio"`
+
+`{"type":"hello","role":"pc_audio","sessionToken":"…"}`, then kind `1` audio packets with section 3's audio header:
+48 kHz stereo Int16LE, 10 ms or so each. Silence need not be sent. Nothing is sent while `audio` is off.
