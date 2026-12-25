@@ -2,7 +2,7 @@
 
 Two directions over one trust relationship between a Mac (Cyclop) and a Windows PC (DeskBeam):
 
-- **Share Mac** (sections 3–5, unchanged messages from v2.3): the Mac's screen and sound on the PC, the PC's input on the Mac.
+- **Share Mac** (sections 3–5, same messages as v2.3): the Mac's screen and sound on the PC, the PC's input on the Mac.
 - **Open PC** (section 6, new): the PC's screen and sound on the Mac, the Mac's input on the PC.
 
 Every TCP connection is opened **from Windows to the Mac**, in both directions. v3 is **not** wire compatible with
@@ -76,7 +76,7 @@ The first transport message on any socket is its `hello`:
  "devicePixelRatio":1.0,"codecs":["hevc10","hevc","h264"],"host":{"available":true,"secureDesktop":false}}
 ```
 
-- `codecs`: what the PC decodes (Share Mac), as in v2.3.
+- `codecs`: what the PC decodes (Share Mac), best first.
 - `host.available`: the PC allows Open PC. `host.secureDesktop`: the DeskBeam service is installed, so UAC prompts, the
   lock screen and elevated windows are shown and controllable. Changes are sent as `{"type":"host_info","available":…,"secureDesktop":…}`.
 - Mac replies `{"type":"auth_ok","deviceId":…,"deviceName":…}`; on a **pairing** connection instead
@@ -87,21 +87,22 @@ The first transport message on any socket is its `hello`:
 `K7QM-2XWP-D4NR`. Valid five minutes, one success or five failures. It must be this long: an attacker who sees message 1
 can test guesses offline. Input ignores case, spaces and dashes.
 
-Unchanged from v2.3, now inside the secure transport: `ping`/`pong`, `display_info`, `stream_start`, `stream_options`,
-`stream_stop`, `viewer_closed`, `clipboard`.
+Other control messages:
+
+- Windows → Mac `{"type":"ping","ts":1700000000000}` every 5 s; Mac echoes `{"type":"pong","ts":1700000000000}`.
+- Windows → Mac `{"type":"display_info","width":2560,"height":1440,"devicePixelRatio":1.0}` when its monitor changes
+  (physical pixels, never DPI-scaled units).
+- Mac → Windows, Share Mac starts:
+  `{"type":"stream_start","sessionToken":"<32 hex>","wsPort":57820,"mode":"mirror"|"extend","codec":"hevc10"|"hevc"|"h264","fps":60,"width":2560,"height":1440,"audio":true,"control":true}`
+- Mac → Windows, switched live: `{"type":"stream_options","audio":true,"control":false}` (also sent on `video`).
+- Mac → Windows, ends: `{"type":"stream_stop"}`. Windows → Mac, the user closed the viewer: `{"type":"viewer_closed"}`.
+- Either way `{"type":"clipboard","text":"…"}` when copied text changes and sync is on: plain text, at most 256 KiB of
+  UTF-8 (longer is skipped, not cut). A receiver remembers the last text sent or received and never echoes it.
 
 ## 3. Share Mac: Video + Input Channel (`role: "video"`)
 
-1. Windows opens a secure socket (section 1) to the host of its control connection, port `wsPort`, and sends as `hello`:
-   ```json
-   {
-     "type": "hello",
-     "role": "video",
-     "sessionToken": "<sessionToken>",
-     "width": 2560,
-     "height": 1440
-   }
-   ```
+1. Windows opens another secure socket (section 1) to the host of its control connection, port `wsPort`, and sends
+   `{"type":"hello","role":"video","sessionToken":"…","width":2560,"height":1440}`.
 2. Mac validates `sessionToken` and sends `video_config` (and re-sends on resolution/codec change):
    ```json
    {
@@ -115,9 +116,9 @@ Unchanged from v2.3, now inside the secure transport: `ping`/`pong`, `display_in
      "control": true
    }
    ```
-   - `codecType`: `"hevc10"`, `"hevc"`, or `"h264"` (omitted in v1/v2.0 → infer `"h264"` when `codec` starts with `"avc1"` or `"hevc"` when `"hvc1"`/`"hev1"`). `"bitDepth": 10` may also be included for `"hevc10"`.
-   - Mac may also send `{"type":"stream_options","audio":true,"control":true}` over the video socket when toggled live.
-3. **Binary Frames (Mac → Windows) — 13-byte Big-Endian Header:**
+   - `codecType`: `"hevc10"`, `"hevc"` or `"h264"`; with `"hevc10"` also `"bitDepth": 10`.
+   - `{"type":"stream_options","audio":true,"control":true}` arrives here too when toggled live.
+3. **Media (Mac → Windows), payload of a kind `1` message — 13-byte Big-Endian Header:**
    Byte `0` bit 7 (`0x80`) distinguishes Video (`0`) vs Audio (`1`).
 
    **Video Frame (`(byte[0] & 0x80) == 0`):**
@@ -143,7 +144,7 @@ Unchanged from v2.3, now inside the secure transport: `ping`/`pong`, `display_in
    { "type": "request_keyframe" }
    ```
 
-5. **Remote Input Events (Windows → Mac on video WebSocket):**
+5. **Remote Input Events (Windows → Mac on the video socket):**
    Only honored by Mac when remote control is enabled (`control: true`). Coordinates `x`, `y` are normalized floats in `[0.0, 1.0]` relative to the streamed Mac display rect (ignoring letterbox bars).
 
    - **Mouse move:**
@@ -160,23 +161,14 @@ Unchanged from v2.3, now inside the secure transport: `ping`/`pong`, `display_in
      `{"type":"input","kind":"key_up","code":"KeyA","repeat":false,"shift":false,"ctrl":false,"alt":false,"meta":false}`
      (`code`: W3C `KeyboardEvent.code`, e.g. `"KeyA"`, `"Digit1"`, `"Enter"`, `"Backspace"`, `"Space"`, `"ArrowLeft"`, `"MetaLeft"`, `"ControlLeft"`, `"AltLeft"`, `"ShiftLeft"`, `"F1"`..`"F12"`).
 
-## 4. Dedicated Audio Channel (`role: "audio"`, optional v2.2+)
+## 4. Share Mac: Audio Channel (`role: "audio"`)
 
-To eliminate TCP head-of-line blocking behind large video keyframes, v1.2+ receivers open a separate WebSocket connection to `ws://<mac-host>:<wsPort>/` alongside the video socket and send:
-```json
-{
-  "type": "hello",
-  "role": "audio",
-  "sessionToken": "<sessionToken>"
-}
-```
-- Mac validates `sessionToken` and binds this socket as the active audio stream.
-- When an `"audio"` socket is connected, Mac sends all binary `0x80` audio frames exclusively on the `"audio"` socket.
-- Backwards compatibility: if no `"audio"` socket is connected, Mac continues sending `0x80` audio frames on the `"video"` socket as in v2.0/v2.1.
+A third secure socket, so sound never queues behind a large keyframe. Windows opens it alongside `video` and sends
+`{"type":"hello","role":"audio","sessionToken":"…"}`; the Mac sends every audio packet here, never on `video`.
 
-## 5. Cursor Shape Sync & LTR Frame Acks (v2.3+, optional on Video Channel)
+## 5. Cursor Shape Sync & LTR Frame Acks (on `video`)
 
-1. **Cursor Shape (Mac → Windows, JSON text frame on `role: "video"` when `control` is ON):**
+1. **Cursor Shape (Mac → Windows, JSON on `role: "video"` when `control` is ON):**
    - First time a cursor image `hash` (16 lowercase hex chars) is sent during a video session:
      ```json
      {
@@ -199,7 +191,7 @@ To eliminate TCP head-of-line blocking behind large video keyframes, v1.2+ recei
      ```json
      { "type": "cursor", "visible": false }
      ```
-2. **LTR Frame Acknowledgment (Windows → Mac, JSON text frame on `role: "video"`):**
+2. **LTR Frame Acknowledgment (Windows → Mac, JSON on `role: "video"`):**
    - Windows periodically acknowledges the highest `seq` successfully decoded (e.g. every ~150 ms or ~10 decoded frames):
      ```json
      { "type": "frame_ack", "seq": 12345 }
@@ -235,12 +227,17 @@ At most one session in either direction at a time: starting one while the other 
    The next media frame after a `pc_config` is a keyframe. `codecType`: `"hevc"` or `"h264"`.
 2. Windows → Mac media, kind `1`: the 13-byte video header of section 3 + Annex B. Keyframes carry their parameter sets.
    One access unit per message, no B-frames, limited-range BT.709 4:2:0 8-bit. Windows drops frames **before** encoding
-   when the socket is behind, never after, so the reference chain never breaks. When nothing changes on screen nothing
-   is sent.
+   when the socket is behind, never after, so the reference chain never breaks.
+   **Static screen:** Windows keeps the last captured texture. After changes stop it encodes that texture again a few
+   more times (about 10, at the frame rate) — this flushes a frame the encoder may be holding and sharpens the picture
+   left by motion — then goes quiet. `request_keyframe` on a quiet screen encodes it once more, as a keyframe.
 3. Windows → Mac `cursor`, exactly as section 5.1 (`visible:false` when hidden). The pointer is never in the picture.
-4. Mac → Windows `input`, exactly as section 5 of the Share Mac channel (section 3, item 5), coordinates relative to the
-   current monitor. `code` is the PC key to press: the Mac has already turned Command into Control. Wheel deltas: `120`
-   is one notch, fractions of it are normal. `key_down` with `repeat:true` repeats.
+4. Mac → Windows `input`, in the format of section 3, item 5, coordinates relative to the
+   current monitor. `code` is the PC key to press, by position (scan code): the Mac has already turned Command into
+   `ControlLeft`/`ControlRight`, Control into `MetaLeft`, Option into `AltLeft`/`AltRight`. Windows uses `code` alone
+   and ignores the modifier booleans. Wheel: `120` is one notch, fractions are normal; negative
+   `dy` scrolls **up** and negative `dx` left, so `MOUSEEVENTF_WHEEL` gets `-dy` and `MOUSEEVENTF_HWHEEL` gets `dx`.
+   `key_down` with `repeat:true` is another key-down.
 5. Mac → Windows `{"type":"request_keyframe"}`,
    `{"type":"pc_options","monitor":"\\\\.\\DISPLAY2","audio":true}` (either field optional), and
    `{"type":"release_all"}` when the Mac window loses focus: release all keys and buttons.
