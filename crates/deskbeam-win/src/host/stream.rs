@@ -62,8 +62,10 @@ pub struct Shared {
 
 /// A locked / secure desktop that does not come back within this long ends the session.
 const LOCKED_LIMIT: Duration = Duration::from_secs(60);
-/// Rebuilds in a row that fail for other reasons before the session gives up.
+/// Failures in a row (opening, capturing or encoding, without one encoded frame in between) before the session gives up.
 const MAX_RETRIES: u32 = 5;
+/// How long a new duplication may take to deliver its first picture before a black one is sent instead.
+const FIRST_PICTURE: Duration = Duration::from_millis(250);
 
 struct Pipeline {
     output: Output,
@@ -156,6 +158,16 @@ impl Cursor {
     }
 }
 
+/// Waits before a rebuild; a monitor chosen meanwhile is kept. False when the session is over.
+fn pause(cmds: &Receiver<Cmd>, want: &mut Option<String>, time: Duration) -> bool {
+    match cmds.recv_timeout(time) {
+        Ok(Cmd::Monitor(id)) => *want = Some(id),
+        Ok(Cmd::Keyframe) | Err(RecvTimeoutError::Timeout) => {} // a rebuild starts with a keyframe anyway
+        Err(RecvTimeoutError::Disconnected) => return false,
+    }
+    true
+}
+
 fn micros(epoch: Instant) -> u64 {
     epoch.elapsed().as_micros() as u64
 }
@@ -163,9 +175,10 @@ fn micros(epoch: Instant) -> u64 {
 /// Runs until `cmds` is disconnected, the writer is gone, or the session fails (then `Out::Failed` is the last
 /// message).
 pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
+    // Frames encoded so far (also the next sequence number).
+    let seq = Arc::new(AtomicU32::new(0));
     let sink: Sink = {
-        let (out, shared) = (out.clone(), shared.clone());
-        let seq = AtomicU32::new(0);
+        let (out, shared, seq) = (out.clone(), shared.clone(), seq.clone());
         Arc::new(move |e: Encoded| {
             let n = seq.fetch_add(1, Ordering::Relaxed);
             shared.outstanding.fetch_add(1, Ordering::AcqRel);
@@ -178,34 +191,41 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
     let mut sent_config: Option<PcConfig> = None;
     let mut cursor = Cursor::default();
     let mut retries = 0u32;
+    let mut fault: Option<Failure> = None;
     let mut denied_since: Option<Instant> = None;
 
     'rebuild: loop {
+        if let Some(f) = fault.take() {
+            retries += 1;
+            if retries > MAX_RETRIES {
+                let _ = out.send(Out::Failed(f));
+                return;
+            }
+            if !pause(&cmds, &mut want, Duration::from_millis(250 * retries as u64)) {
+                return;
+            }
+        }
         let mut p = match open(want.as_deref(), &start, secure_desktop, &sink) {
             Ok(p) => p,
             Err(f) => {
                 // At the start there is no session yet: report right away. Later the desktop may come back (the
                 // secure desktop closes, a mode change settles): retry for a while first.
-                let give_up = sent_config.is_none()
-                    || if f.reason == "locked" {
-                        denied_since.get_or_insert_with(Instant::now).elapsed() > LOCKED_LIMIT
-                    } else {
-                        retries += 1;
-                        retries > MAX_RETRIES
-                    };
-                if give_up {
+                let locked = f.reason == "locked";
+                if sent_config.is_none() || (locked && denied_since.get_or_insert_with(Instant::now).elapsed() > LOCKED_LIMIT) {
                     let _ = out.send(Out::Failed(f));
                     return;
                 }
-                match cmds.recv_timeout(Duration::from_millis(250 * retries.max(1) as u64)) {
-                    Ok(Cmd::Monitor(id)) => want = Some(id),
-                    Ok(Cmd::Keyframe) | Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
+                if !locked {
+                    fault = Some(f);
+                } else if !pause(&cmds, &mut want, Duration::from_millis(250)) {
+                    return;
                 }
                 continue;
             }
         };
-        (retries, denied_since) = (0, None);
+        denied_since = None;
+        let (opened, first_seq) = (Instant::now(), seq.load(Ordering::Relaxed));
+        let mut pictured = false;
         *shared.monitor.lock().unwrap() = p.output.rect;
         if sent_config.as_ref() != Some(&p.config) {
             if out.send(Out::Config(p.config.to_json())).is_err() {
@@ -236,10 +256,16 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
             }
             if p.enc.failed() {
                 log("host: encoder failed, rebuilding");
-                retries += 1;
+                fault = Some(Failure::new("no_encoder", format!("{} keeps failing.", p.enc.name)));
                 continue 'rebuild;
             }
-            let can = p.enc.ready() && shared.outstanding.load(Ordering::Acquire) < pc::MAX_OUTSTANDING;
+            // Opening alone proves nothing: only an encoded frame ends a run of failures.
+            if retries > 0 && seq.load(Ordering::Relaxed) != first_seq {
+                retries = 0;
+            }
+            // The texture is black until the duplication delivers its first picture: do not encode that.
+            let hold = !pictured && opened.elapsed() < FIRST_PICTURE;
+            let can = !hold && p.enc.ready() && shared.outstanding.load(Ordering::Acquire) < pc::MAX_OUTSTANDING;
             let timeout_ms = match pacer.wait_us(micros(epoch)) {
                 Some(0) if can => 0,
                 Some(0) => 2, // due, but the socket or the encoder is behind: look again shortly
@@ -247,12 +273,15 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
                 None => 100,
             };
             match p.dupl.next(timeout_ms, &mut pointer) {
-                Ok(Next::Frame) => pacer.captured(),
+                Ok(Next::Frame) => {
+                    pictured = true;
+                    pacer.captured();
+                }
                 Ok(Next::Idle) => {}
                 Ok(Next::Lost) => continue 'rebuild,
                 Err(e) => {
                     log(&format!("host: capture: {e}"));
-                    retries += 1;
+                    fault = Some(Failure::new("capture_failed", format!("Screen capture keeps failing: {e}")));
                     continue 'rebuild;
                 }
             }
@@ -262,11 +291,12 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
                 }
             }
             let now = micros(epoch);
-            if pacer.should_encode(now, shared.outstanding.load(Ordering::Acquire)) && p.enc.ready() {
+            let hold = !pictured && opened.elapsed() < FIRST_PICTURE;
+            if !hold && pacer.should_encode(now, shared.outstanding.load(Ordering::Acquire)) && p.enc.ready() {
                 let key = pacer.encoded(now);
                 if let Err(e) = p.conv.convert().and_then(|nv12| p.enc.encode(&nv12, now, key)) {
                     log(&format!("host: encode: {e}"));
-                    retries += 1;
+                    fault = Some(Failure::new("no_encoder", format!("{} keeps failing: {e}", p.enc.name)));
                     continue 'rebuild;
                 }
             }

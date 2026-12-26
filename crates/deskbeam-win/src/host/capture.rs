@@ -161,6 +161,8 @@ pub struct Duplication {
     pub rotation: DXGI_MODE_ROTATION,
     shape_buf: Vec<u8>,
     visible: Option<bool>,
+    /// Whether `texture` holds a picture yet.
+    filled: bool,
     /// Size of the last acquired desktop texture (diagnostics).
     pub source: Option<(u32, u32)>,
 }
@@ -210,7 +212,7 @@ impl Duplication {
                     dev.context.ClearRenderTargetView(&v, &[0.0, 0.0, 0.0, 1.0]);
                 }
             }
-            Ok(Duplication { dupl, context: dev.context.clone(), texture, width, height, rotation: desc.Rotation, shape_buf: Vec::new(), visible: None, source: None })
+            Ok(Duplication { dupl, context: dev.context.clone(), texture, width, height, rotation: desc.Rotation, shape_buf: Vec::new(), visible: None, filled: false, source: None })
         }
     }
 
@@ -238,7 +240,9 @@ impl Duplication {
                         pointer.push(Pointer::Shape(img));
                     }
                 }
-                if info.LastPresentTime == 0 {
+                // No new picture, only the pointer. The first frame of a duplication is taken regardless: it carries
+                // the current desktop, and on a static screen nothing else would follow.
+                if info.LastPresentTime == 0 && self.filled {
                     return Ok(Next::Idle);
                 }
                 let tex: ID3D11Texture2D = resource.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?.cast()?;
@@ -250,6 +254,7 @@ impl Duplication {
                     return Err(windows::core::Error::new(E_FAIL, format!("frame {}x{} does not match {}x{}", td.Width, td.Height, self.width, self.height)));
                 }
                 self.context.CopyResource(&self.texture, &tex);
+                self.filled = true;
                 Ok(Next::Frame)
             })();
             let _ = self.dupl.ReleaseFrame();

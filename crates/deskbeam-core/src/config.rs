@@ -104,6 +104,12 @@ impl Config {
         c
     }
 
+    /// True when [`Config::from_json`] would drop pairings an older DeskBeam still uses: the caller keeps a copy of
+    /// the file, so that going back to that version does not mean pairing again.
+    pub fn drops_pairings(json: &str) -> bool {
+        serde_json::from_str::<Config>(json).is_ok_and(|c| c.paired_macs.iter().any(|m| !m.device_id.is_empty() && m.protocol != PAIRING_PROTOCOL))
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("config serializes")
     }
@@ -147,6 +153,8 @@ mod tests {
         assert_eq!(c.client_id, "6f1c1e9e-6a55-4a8e-9a49-0c2a3b4c5d6e");
         assert!(c.paired_macs.is_empty(), "v2 pairings must not be used");
         assert!(c.allow_open_pc, "missing key defaults to on");
+        assert!(Config::drops_pairings(V020));
+        assert!(!Config::drops_pairings(&c.to_json()) && !Config::drops_pairings("") && !Config::drops_pairings("{"));
         assert_eq!(c.preferred_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
         assert!(!c.start_fullscreen);
         assert!(c.swap_ctrl_cmd);

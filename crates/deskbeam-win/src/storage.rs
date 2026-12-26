@@ -26,6 +26,11 @@ impl Store {
     pub fn load() -> Arc<Store> {
         let path = data_dir().join("config.json");
         let text = std::fs::read_to_string(&path).ok();
+        // Pairings from before protocol v3 are about to go: keep the original once, for going back to DeskBeam 1.x.
+        let backup = path.with_file_name("config.v1.bak.json");
+        if text.as_deref().is_some_and(Config::drops_pairings) && !backup.exists() {
+            let _ = std::fs::copy(&path, &backup);
+        }
         let store = Arc::new(Store { cfg: Mutex::new(Config::from_json(text.as_deref().unwrap_or(""))), path });
         if text.is_none() {
             store.save(); // persist the new clientId right away
