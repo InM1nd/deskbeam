@@ -1,7 +1,8 @@
 //! `DeskBeam.exe --selftest-host`: a headless check of everything Open PC needs on this PC. It prints the
 //! adapters and monitors, captures the primary monitor (GPU memory only), encodes 120 frames with each codec's
 //! chosen encoder, and opens the loopback device — then exits. No sockets, no input, nothing written to disk
-//! (log lines go to stderr instead of deskbeam.log), and no picture leaves the GPU except as encoded sizes.
+//! (log lines go to stderr instead of deskbeam.log), and no picture leaves the process: only encoded sizes and a
+//! not-black yes / no per monitor are printed.
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -10,11 +11,54 @@ use std::time::{Duration, Instant};
 use deskbeam_core::pc;
 use deskbeam_core::protocol::Codec;
 
-use super::capture::{self, Converter, Duplication, Next};
+use windows::core::Result;
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::capture::{self, Converter, Device, Duplication, Next};
 use super::encode::{Encoded, Encoder};
 use super::loopback;
 
 const FRAMES: usize = 120;
+
+/// Whether the duplication's current picture is not entirely black: a CPU readback sampled on a 16 px grid, of
+/// which only this yes / no is kept.
+fn lit(dev: &Device, dupl: &Duplication) -> Result<bool> {
+    unsafe {
+        let td = D3D11_TEXTURE2D_DESC {
+            Width: dupl.width,
+            Height: dupl.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        dev.device.CreateTexture2D(&td, None, Some(&mut t))?;
+        let staging = t.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        dev.context.CopyResource(&staging, &dupl.texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        dev.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let src = mapped.pData as *const u8;
+        let mut any = false;
+        'scan: for y in (0..dupl.height as usize).step_by(16) {
+            for x in (0..dupl.width as usize).step_by(16) {
+                let px = src.add(y * mapped.RowPitch as usize + x * 4);
+                if *px > 16 || *px.add(1) > 16 || *px.add(2) > 16 {
+                    any = true;
+                    break 'scan;
+                }
+            }
+        }
+        dev.context.Unmap(&staging, 0);
+        Ok(any)
+    }
+}
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
@@ -62,10 +106,25 @@ pub fn run() -> i32 {
         let check = capture::device_on(&o.adapter).and_then(|dev| {
             let mut dupl = Duplication::new(&dev, o)?;
             let mut pointer = Vec::new();
-            let _ = dupl.next(200, &mut pointer)?;
+            // Like a session: up to 250 ms for the first picture (a new duplication's first acquire is pointer-only).
+            let t = Instant::now();
+            let mut first = None;
+            while first.is_none() && t.elapsed() < Duration::from_millis(250) {
+                if let Next::Frame = dupl.next(50, &mut pointer)? {
+                    first = Some(t.elapsed());
+                }
+            }
+            let lit = if lit(&dev, &dupl)? { "yes" } else { "no" };
             let (w, h) = pc::encode_size(o.rect.width() as u32, o.rect.height() as u32);
             Converter::new(&dev, &dupl, w, h, 60)?.convert()?;
-            Ok(format!("panel {}x{} rotation {}, frame texture {:?} -> NV12 {w}x{h}", dupl.width, dupl.height, dupl.rotation.0, dupl.source))
+            Ok(format!(
+                "panel {}x{} rotation {}, frame texture {:?} -> NV12 {w}x{h}, first picture {}, not black: {lit}",
+                dupl.width,
+                dupl.height,
+                dupl.rotation.0,
+                dupl.source,
+                first.map(|d| format!("after {} ms", d.as_millis())).unwrap_or_else(|| "not within 250 ms".into())
+            ))
         });
         match check {
             Ok(s) => println!("capture  {}: ok, {s}", o.id),
