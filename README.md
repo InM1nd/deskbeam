@@ -97,6 +97,8 @@ It lists adapters and monitors, captures each monitor (in GPU memory only), enco
 
 The TV is connected only while DeskBeam is open on it. It asks for 1440p60; HEVC, or H.264.
 
+Updates: when a newer release is out, the app shows **Update to …**. The first time Android asks you to allow DeskBeam to install apps. It installs only what is signed with the same key, and closes; open it again.
+
 **Why "nearby devices".** A TV that can receive Miracast listens for Wi-Fi Direct all day, and its Wi-Fi leaves the Mac's channel for that about once a second: 80 ms without a packet, measured on a TCL Google TV. DeskBeam pauses that listening during a share and starts it again afterwards; Android wants this permission for the second half. Without it sharing works, with a hitch every second.
 
 **Latency tips.** Turn on the TV's **Game** picture mode: picture processing adds delay no app can remove. A Bluetooth speaker on the TV plays noticeably later than the picture; the TV's own speakers or a cable do not.

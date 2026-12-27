@@ -21,7 +21,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /** The whole app: a surface for the Mac's picture, and over it what to do when there is none. */
-public final class MainActivity extends Activity implements Link.Listener, SurfaceHolder.Callback {
+public final class MainActivity extends Activity implements Link.Listener, Updater.Listener, SurfaceHolder.Callback {
     private static final int ACCENT = 0xFF2EDBB8, BACKGROUND = 0xFF0B1012, KEY = 0xFF1C2628, SECONDARY = 0xFF9FB0B3, FAILURE = 0xFFFF8C73;
     /** Protocol §2: no 0 O 1 I L U. */
     private static final String ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -29,11 +29,12 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
 
     private FrameLayout root;
     private SurfaceView surface;
-    private LinearLayout panel, keys;
-    private TextView title, hint, codeText;
+    private LinearLayout panel, keys, actions;
+    private TextView title, hint, codeText, update, otherMac;
     private final StringBuilder code = new StringBuilder();
     private AudioFocusRequest focus;
     private Radio radio;
+    private Updater updater;
     private Link link;
     private boolean streaming;
     /** The user asked to enter a code while paired: what the link reports meanwhile waits in the two below. */
@@ -53,6 +54,8 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         setContentView(root);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).build();
         radio = new Radio(this);
+        updater = new Updater(this, this);
+        updater.check(Link.version(this));
         if (!radio.mayListen()) requestPermissions(new String[] {android.Manifest.permission.NEARBY_WIFI_DEVICES}, 0);
     }
 
@@ -72,6 +75,25 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         choosing = false;
         showPanel();
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        updater.close();
+        super.onDestroy();
+    }
+
+    // Updates
+
+    @Override
+    public void updateAvailable(String version) {
+        update.setText(getString(R.string.update, version));
+        update.setVisibility(View.VISIBLE);
+    }
+
+    @Override
+    public void updateProgress(int percent) {
+        update.setText(percent < 0 ? getString(R.string.update_failed) : getString(R.string.updating, percent));
     }
 
     // The surface
@@ -136,13 +158,13 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         boolean entry = false, failed = false;
         switch (state) {
             case SEARCHING:
-                text(getString(R.string.searching), getString(R.string.searching_hint) + (mac == null ? "" : "\n" + getString(R.string.other_mac)));
+                text(getString(R.string.searching), getString(R.string.searching_hint));
                 break;
             case CONNECTING:
                 text(getString(R.string.connecting, mac), "");
                 break;
             case READY:
-                text(getString(R.string.ready), getString(R.string.ready_hint, mac) + "\n" + getString(R.string.other_mac));
+                text(getString(R.string.ready), getString(R.string.ready_hint, mac));
                 break;
             case PAIRING:
                 text(getString(R.string.pairing), "");
@@ -158,6 +180,8 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
                     : state == Link.State.FORGOTTEN ? R.string.forgotten : R.string.pair_hint));
         }
         hint.setTextColor(failed ? FAILURE : SECONDARY);
+        actions.setVisibility(entry ? View.GONE : View.VISIBLE);
+        otherMac.setVisibility(mac != null ? View.VISIBLE : View.GONE);
         boolean appears = entry && keys.getVisibility() != View.VISIBLE;
         keys.setVisibility(entry ? View.VISIBLE : View.GONE);
         codeText.setVisibility(entry ? View.VISIBLE : View.GONE);
@@ -201,6 +225,19 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         }
         keys.addView(key(getString(R.string.erase), dp(160), v -> erase()));
         panel.addView(keys);
+        actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER);
+        actions.setPadding(0, dp(24), 0, 0);
+        update = key("", -2, v -> updater.install());
+        update.setVisibility(View.GONE);
+        otherMac = key(getString(R.string.other_mac), -2, v -> chooseMac());
+        otherMac.setVisibility(View.GONE);
+        for (TextView button : new TextView[] {update, otherMac}) {
+            button.setTextSize(16);
+            button.setPadding(dp(20), 0, dp(20), 0);
+            actions.addView(button);
+        }
+        panel.addView(actions);
         text(getString(R.string.searching), "");
         return panel;
     }
@@ -248,6 +285,15 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
 
     // The code
 
+    private void chooseMac() {
+        Link.State state = last;
+        String mac = lastMac;
+        show(Link.State.UNPAIRED, null);
+        last = state;
+        lastMac = mac;
+        choosing = true;
+    }
+
     private void type(char letter) {
         if (code.length() >= CODE_LENGTH) return;
         code.append(letter);
@@ -284,16 +330,6 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
             if (choosing && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
                 choosing = false;
                 show(last, lastMac);
-                return true;
-            }
-            if (!streaming && keys.getVisibility() != View.VISIBLE && event.getRepeatCount() == 0
-                    && (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER || event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
-                Link.State state = last;
-                String mac = lastMac;
-                show(Link.State.UNPAIRED, null);
-                last = state;
-                lastMac = mac;
-                choosing = true;
                 return true;
             }
             // A keyboard types the code too.

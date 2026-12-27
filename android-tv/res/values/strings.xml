@@ -13,6 +13,9 @@
     <string name="ready">Ready</string>
     <string name="ready_hint">Press Share in Cyclop on %s.</string>
     <string name="old_mac">Update Cyclop on your Mac.</string>
-    <string name="other_mac">Press OK to pair with another Mac.</string>
+    <string name="other_mac">Another Mac</string>
+    <string name="update">Update to %s</string>
+    <string name="updating">Updating… %d%%</string>
+    <string name="update_failed">Update failed. Try again</string>
     <string name="erase">Erase</string>
 </resources>

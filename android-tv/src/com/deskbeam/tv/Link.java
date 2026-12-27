@@ -274,7 +274,7 @@ final class Link {
             android.graphics.Point size = size();
             conn.setReadTimeout(SILENCE_MS);
             conn.send(Json.of("type", "hello", "role", "control", "clientName", name == null || name.isEmpty() ? "TV" : name,
-                "version", version(), "screenWidth", size.x, "screenHeight", size.y, "devicePixelRatio", 1.0,
+                "version", version(context), "screenWidth", size.x, "screenHeight", size.y, "devicePixelRatio", 1.0,
                 "codecs", new JSONArray().put("hevc").put("h264"), "host", Json.of("available", false, "secureDesktop", false),
                 "deviceType", "tv", "maxFps", 60));
             pinger = new Thread(() -> {
@@ -325,7 +325,7 @@ final class Link {
         }
     }
 
-    private String version() {
+    static String version(Context context) {
         try {
             return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {

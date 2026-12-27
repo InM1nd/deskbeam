@@ -11,7 +11,7 @@ TOOLS="$ANDROID_HOME/build-tools/34.0.0" PLATFORM="$ANDROID_HOME/platforms/andro
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}"
 
 # One version for the PC and the TV: they are released together.
-VERSION=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' ../Cargo.toml | head -1)
+VERSION=${DESKBEAM_TV_VERSION:-$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' ../Cargo.toml | head -1)}
 IFS=. read -r MAJOR MINOR PATCH <<<"${VERSION%%-*}"
 OUT=../target/android-tv
 rm -rf "$OUT" && mkdir -p "$OUT/classes" "$OUT/gen" "$OUT/dex" ../dist
