@@ -69,7 +69,6 @@ final class Updater {
         new Thread(() -> {
             try {
                 HttpURLConnection http = open(LATEST);
-                http.setRequestProperty("Accept", "application/vnd.github+json");
                 ByteArrayOutputStream body = new ByteArrayOutputStream();
                 try (InputStream in = http.getInputStream()) {
                     copy(in, body, 2 << 20, 0);
@@ -84,7 +83,7 @@ final class Updater {
                     url = asset.getString("browser_download_url");
                     activity.runOnUiThread(() -> listener.updateAvailable(version));
                 }
-            } catch (IOException | JSONException e) {
+            } catch (IOException | JSONException | RuntimeException e) {
                 Log.i(TAG, "no update check: " + e);
             }
         }, "update-check").start();
