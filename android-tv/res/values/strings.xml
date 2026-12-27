@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DeskBeam</string>
+    <string name="searching">Looking for your Mac…</string>
+    <string name="searching_hint">Open Cyclop on the Mac. Both devices must be on the same network.</string>
+    <string name="pair_title">Pair with your Mac</string>
+    <string name="pair_hint">In Cyclop choose Pair, then enter the code here.</string>
+    <string name="pairing">Pairing…</string>
+    <string name="pair_failed">The code did not work. Get a new one in Cyclop and try again.</string>
+    <string name="pair_inactive">No Mac is waiting for a code. Choose Pair in Cyclop first.</string>
+    <string name="forgotten">This Mac no longer knows the TV. Pair again.</string>
+    <string name="connecting">Connecting to %s…</string>
+    <string name="ready">Ready</string>
+    <string name="ready_hint">Press Share in Cyclop on %s.</string>
+    <string name="old_mac">Update Cyclop on your Mac.</string>
+    <string name="erase">Erase</string>
+</resources>

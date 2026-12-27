@@ -16,7 +16,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build DeskBeam-tv.apk
+        env:
+          KEYSTORE: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          DESKBEAM_KEYSTORE_PASS: ${{ secrets.TV_KEYSTORE_PASS }}
+        run: |
+          # Another key would make an app that no TV accepts as an update.
+          [ -n "$KEYSTORE" ] || { echo "::error::TV_KEYSTORE_BASE64 is not set"; exit 1; }
+          export DESKBEAM_KEYSTORE="$RUNNER_TEMP/tv.keystore"
+          base64 -d <<<"$KEYSTORE" > "$DESKBEAM_KEYSTORE"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          android-tv/build.sh
+          rm "$DESKBEAM_KEYSTORE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeskBeam-tv
+          path: dist/DeskBeam-tv.apk
+          if-no-files-found: error
+
   release:
+    needs: tv
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,13 +85,20 @@ jobs:
           $size = (Get-Item dist/DeskBeam-win-x64.exe).Length
           "DeskBeam-win-x64.exe: $size bytes ({0:N2} MB)" -f ($size / 1MB)
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: DeskBeam-tv
+          path: dist
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         working-directory: dist
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 DeskBeam-win-x64.exe).Hash.ToLowerInvariant()
           # GNU coreutils format: "<hash><two spaces><file>", LF line ending
-          [System.IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", "$hash  DeskBeam-win-x64.exe`n")
+          $sums = foreach ($file in "DeskBeam-win-x64.exe", "DeskBeam-tv.apk") {
+            "$((Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant())  $file`n"
+          }
+          [System.IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", -join $sums)
           Get-Content SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -78,4 +112,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/DeskBeam-win-x64.exe
+            dist/DeskBeam-tv.apk
             dist/SHA256SUMS.txt

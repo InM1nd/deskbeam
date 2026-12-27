@@ -13,6 +13,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build DeskBeam-tv.apk with a throwaway key
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          keytool -genkeypair -keystore "$RUNNER_TEMP/k" -storepass throwaway -alias k -keyalg RSA -keysize 2048 -dname CN=CI
+          DESKBEAM_KEYSTORE="$RUNNER_TEMP/k" DESKBEAM_KEYSTORE_PASS=throwaway android-tv/build.sh
+
   build:
     runs-on: windows-latest
     steps:

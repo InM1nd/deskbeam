@@ -30,7 +30,7 @@ Upgrading from older versions is automatic via **Check for Updates…** in the t
 
 ## Pairing with Cyclop (Mac)
 
-1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair PC**. A 12-character pairing code appears, like `K7QM-2XWP-D4NR` (valid for 5 minutes).
+1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair** (**Pair PC** before Cyclop 0.21). A 12-character pairing code appears, like `K7QM-2XWP-D4NR` (valid for 5 minutes).
 2. On Windows, the **Pair with Mac** dialog opens automatically on first run (or via tray menu → **Pair with Mac…**).
 3. Select the discovered Mac — or enter its address manually (`192.168.1.42:57820` or a Tailscale MagicDNS hostname).
 4. Type or paste the code (case, spaces and dashes don't matter) and click **Pair**. DeskBeam will reconnect automatically from now on.
@@ -86,6 +86,25 @@ It lists adapters and monitors, captures each monitor (in GPU memory only), enco
 
 ---
 
+## DeskBeam on a TV (Android TV / Google TV)
+
+`DeskBeam-tv.apk` turns a TV with Android 13 or newer into a screen for the Mac: Mirror, or Extend with the TV as a second monitor, with the Mac's sound. It speaks the same encrypted protocol straight to the TV's hardware decoder — no Cast, no buffer. Needs a Cyclop that knows about TVs (0.21 or newer).
+
+1. On the TV, turn on developer options and network (USB) debugging, then from a computer: `adb connect <tv-ip>:5555` and `adb install -r DeskBeam-tv.apk`. Turn debugging off again afterwards.
+2. Open **DeskBeam** on the TV and allow it to find nearby devices.
+3. In Cyclop's DeskBeam tab click **Pair** and enter the code with the remote. Once.
+4. From then on: open DeskBeam on the TV, press **Share** in Cyclop. **Back** ends the share.
+
+The TV is connected only while DeskBeam is open on it. It asks for 1440p60; HEVC, or H.264.
+
+**Why "nearby devices".** A TV that can receive Miracast listens for Wi-Fi Direct all day, and its Wi-Fi leaves the Mac's channel for that about once a second: 80 ms without a packet, measured on a TCL Google TV. DeskBeam pauses that listening during a share and starts it again afterwards; Android wants this permission for the second half. Without it sharing works, with a hitch every second.
+
+**Latency tips.** Turn on the TV's **Game** picture mode: picture processing adds delay no app can remove. A Bluetooth speaker on the TV plays noticeably later than the picture; the TV's own speakers or a cable do not.
+
+`adb logcat -s DeskBeam` prints frame rate, bitrate, decode time and network queueing every five seconds.
+
+---
+
 ## Network & Firewall Note
 
 All connections are initiated **from Windows → Mac**, Open PC included (no inbound Windows Firewall rules required).
@@ -110,6 +129,7 @@ crates/deskbeam-core   Cross-platform library: protocol v3 messages, Noise secur
                        Annex B helpers, Open PC input / pacing / cursor / PCM conversion, semver,
                        SHA256SUMS parser, scan-code keymap, Fit/Fill layout, config, clipboard,
                        audio jitter buffer, programmatic icon artwork (unit-tested on any OS)
+android-tv             The TV app: plain Java on the platform's own crypto, decoder and sound, no dependencies
 crates/deskbeam-win    Windows binary (DeskBeam.exe): Win32 tray, dark Fluent dialogs, layered HUD,
                        clipboard listener, mDNS + secure WebSocket network, D3D11 + Media Foundation
                        GPU decoder, WASAPI audio, viewer window, Open PC host (host/: Desktop
@@ -134,5 +154,11 @@ To regenerate the embedded multi-resolution icon (`crates/deskbeam-win/assets/De
 cargo run -p deskbeam-core --example gen_ico -- crates/deskbeam-win/assets/DeskBeam.ico
 ```
 
+The TV app builds with the Android SDK's own tools in a few seconds (see the top of `android-tv/build.sh`), and checks its handshake against the vectors in PROTOCOL.md on the way:
+
+```sh
+android-tv/build.sh                       # → dist/DeskBeam-tv.apk
+```
+
 ### Releasing
-Bump `version` in `[workspace.package]` of `Cargo.toml` and push a matching `vX.Y.Z` tag (or run the **Release** workflow manually). GitHub Actions tests, builds `DeskBeam-win-x64.exe`, generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+Bump `version` in `[workspace.package]` of `Cargo.toml` and push a matching `vX.Y.Z` tag (or run the **Release** workflow manually). GitHub Actions tests, builds `DeskBeam-win-x64.exe` and `DeskBeam-tv.apk` (signed with the repository secrets `TV_KEYSTORE_BASE64` and `TV_KEYSTORE_PASS`), generates `SHA256SUMS.txt`, and publishes the GitHub Release.

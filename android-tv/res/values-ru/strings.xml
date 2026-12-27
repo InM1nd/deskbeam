@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DeskBeam</string>
+    <string name="searching">Ищу ваш Mac…</string>
+    <string name="searching_hint">Откройте Cyclop на Mac. Оба устройства должны быть в одной сети.</string>
+    <string name="pair_title">Подключение к Mac</string>
+    <string name="pair_hint">Нажмите в Cyclop «Связать» и введите код здесь.</string>
+    <string name="pairing">Подключаюсь…</string>
+    <string name="pair_failed">Код не подошёл. Получите новый в Cyclop и попробуйте ещё раз.</string>
+    <string name="pair_inactive">Ни один Mac не ждёт код. Сначала нажмите в Cyclop «Связать».</string>
+    <string name="forgotten">Mac больше не знает этот телевизор. Подключите его заново.</string>
+    <string name="connecting">Подключаюсь к %s…</string>
+    <string name="ready">Готово</string>
+    <string name="ready_hint">Нажмите «Показать» в Cyclop на %s.</string>
+    <string name="old_mac">Обновите Cyclop на Mac.</string>
+    <string name="erase">Стереть</string>
+</resources>

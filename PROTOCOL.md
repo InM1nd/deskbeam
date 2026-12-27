@@ -77,6 +77,11 @@ The first transport message on any socket is its `hello`:
 ```
 
 - `codecs`: what the PC decodes (Share Mac), best first.
+- Optional, sent by DeskBeam on a TV: `"deviceType":"tv"` — a screen and speakers only. The Mac shares to it with
+  `control` off (its pointer is in the picture) and never sends it the clipboard. `"maxFps":60` — the most the device can
+  show; the Mac shares at no more than that.
+- The Mac keeps one control connection per `clientId`, the newest, and several devices side by side. A share or Open PC
+  runs with one of them from start to end; the others hear nothing of it.
 - `host.available`: the PC allows Open PC. `host.secureDesktop`: the DeskBeam service is installed, so UAC prompts, the
   lock screen and elevated windows are shown and controllable. Changes are sent as `{"type":"host_info","available":…,"secureDesktop":…}`.
 - Mac replies `{"type":"auth_ok","deviceId":…,"deviceName":…}`; on a **pairing** connection instead
