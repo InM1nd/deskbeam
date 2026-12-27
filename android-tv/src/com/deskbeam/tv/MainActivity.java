@@ -36,6 +36,10 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
     private Radio radio;
     private Link link;
     private boolean streaming;
+    /** The user asked to enter a code while paired: what the link reports meanwhile waits in the two below. */
+    private boolean choosing;
+    private Link.State last = Link.State.SEARCHING;
+    private String lastMac;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -65,6 +69,7 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
     @Override
     protected void onStop() {
         link.close();
+        choosing = false;
         showPanel();
         super.onStop();
     }
@@ -125,16 +130,19 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
     // The panel
 
     private void show(Link.State state, String mac) {
+        last = state;
+        lastMac = mac;
+        if (choosing) return;
         boolean entry = false, failed = false;
         switch (state) {
             case SEARCHING:
-                text(getString(R.string.searching), getString(R.string.searching_hint));
+                text(getString(R.string.searching), getString(R.string.searching_hint) + (mac == null ? "" : "\n" + getString(R.string.other_mac)));
                 break;
             case CONNECTING:
                 text(getString(R.string.connecting, mac), "");
                 break;
             case READY:
-                text(getString(R.string.ready), getString(R.string.ready_hint, mac));
+                text(getString(R.string.ready), getString(R.string.ready_hint, mac) + "\n" + getString(R.string.other_mac));
                 break;
             case PAIRING:
                 text(getString(R.string.pairing), "");
@@ -245,6 +253,7 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         code.append(letter);
         showCode();
         if (code.length() == CODE_LENGTH) {
+            choosing = false;
             link.pair(code.toString());
             code.setLength(0);
         }
@@ -270,6 +279,21 @@ public final class MainActivity extends Activity implements Link.Listener, Surfa
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && streaming) {
                 link.endShare();
+                return true;
+            }
+            if (choosing && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                choosing = false;
+                show(last, lastMac);
+                return true;
+            }
+            if (!streaming && keys.getVisibility() != View.VISIBLE && event.getRepeatCount() == 0
+                    && (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_CENTER || event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                Link.State state = last;
+                String mac = lastMac;
+                show(Link.State.UNPAIRED, null);
+                last = state;
+                lastMac = mac;
+                choosing = true;
                 return true;
             }
             // A keyboard types the code too.

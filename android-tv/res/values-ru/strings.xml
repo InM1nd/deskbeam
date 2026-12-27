@@ -13,5 +13,6 @@
     <string name="ready">Готово</string>
     <string name="ready_hint">Нажмите «Показать» в Cyclop на %s.</string>
     <string name="old_mac">Обновите Cyclop на Mac.</string>
+    <string name="other_mac">Нажмите OK, чтобы подключить другой Mac.</string>
     <string name="erase">Стереть</string>
 </resources>
