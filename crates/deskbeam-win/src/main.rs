@@ -26,6 +26,8 @@ mod storage;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod tv;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod updater;

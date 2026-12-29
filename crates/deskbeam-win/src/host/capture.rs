@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LE
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+use windows::Win32::Graphics::Gdi::{DeleteObject, EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, HBRUSH};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR, ICONINFO};
 
 /// One desktop output of one adapter.
 #[derive(Clone)]
@@ -126,6 +127,10 @@ pub fn device_on(adapter: &IDXGIAdapter1) -> Result<Device> {
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
+        // A game that keeps the GPU full must not make the conversion of its own picture wait.
+        if let Ok(d) = device.cast::<IDXGIDevice>() {
+            let _ = d.SetGPUThreadPriority(7);
+        }
         let mut token = 0u32;
         let mut manager = None;
         MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -136,8 +141,10 @@ pub fn device_on(adapter: &IDXGIAdapter1) -> Result<Device> {
 }
 
 pub enum Next {
-    /// Nothing new (timeout, or only the pointer moved).
+    /// Nothing new.
     Idle,
+    /// The same desktop picture, but the pointer moved or changed.
+    Pointer,
     /// A new desktop picture is in [`Duplication::texture`].
     Frame,
     /// Duplication must be recreated: mode change, desktop switch, full-screen app, ACCESS_LOST.
@@ -239,7 +246,7 @@ impl Duplication {
                     }
                 }
                 if info.LastPresentTime == 0 {
-                    return Ok(Next::Idle);
+                    return Ok(if info.LastMouseUpdateTime != 0 { Next::Pointer } else { Next::Idle });
                 }
                 let tex: ID3D11Texture2D = resource.as_ref().ok_or_else(|| windows::core::Error::from(E_FAIL))?.cast()?;
                 let mut td = D3D11_TEXTURE2D_DESC::default();
@@ -275,6 +282,56 @@ impl Duplication {
     }
 }
 
+/// The desktop picture with the pointer drawn in, for a receiver that cannot draw it itself (§7). A second texture:
+/// the pointer must be able to leave the picture again.
+pub struct WithPointer {
+    texture: ID3D11Texture2D,
+    surface: IDXGISurface1,
+    /// The pointer drawn last and its hot spot.
+    known: (HCURSOR, (i32, i32)),
+}
+
+impl WithPointer {
+    pub fn new(dev: &Device, dupl: &Duplication) -> Result<WithPointer> {
+        let mut td = D3D11_TEXTURE2D_DESC::default();
+        unsafe { dupl.texture.GetDesc(&mut td) };
+        td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32;
+        let mut texture = None;
+        unsafe { dev.device.CreateTexture2D(&td, None, Some(&mut texture))? };
+        let texture: ID3D11Texture2D = texture.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        Ok(WithPointer { surface: texture.cast()?, texture, known: Default::default() })
+    }
+
+    /// Takes the newest picture over. Costs a GPU copy, and the drawing only while there is a pointer: a game hides it.
+    pub fn draw(&mut self, dupl: &Duplication, rect: Rect) {
+        unsafe {
+            dupl.context.CopyResource(&self.texture, &dupl.texture);
+            // ponytail: no pointer on a rotated monitor, where it would have to be turned; nobody plays on one.
+            if dupl.visible != Some(true) || !matches!(dupl.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED) {
+                return;
+            }
+            let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut info).is_err() || info.flags != CURSOR_SHOWING || info.hCursor.is_invalid() {
+                return;
+            }
+            if self.known.0 != info.hCursor {
+                let mut icon = ICONINFO::default();
+                if GetIconInfo(info.hCursor, &mut icon).is_err() {
+                    return;
+                }
+                let _ = DeleteObject(icon.hbmMask);
+                let _ = DeleteObject(icon.hbmColor);
+                self.known = (info.hCursor, (icon.xHotspot as i32, icon.yHotspot as i32));
+            }
+            let (x, y) = (info.ptScreenPos.x - rect.left - self.known.1 .0, info.ptScreenPos.y - rect.top - self.known.1 .1);
+            if let Ok(dc) = self.surface.GetDC(false) {
+                let _ = DrawIconEx(dc, x, y, info.hCursor, 0, 0, 0, HBRUSH::default(), DI_NORMAL);
+                let _ = self.surface.ReleaseDC(None);
+            }
+        }
+    }
+}
+
 /// Clockwise stream rotation that turns the panel-oriented duplication image into the desktop as the user sees it.
 /// Microsoft's DesktopDuplication sample maps a ROTATE90 source point (x, y) to desktop (W - y, x): a clockwise
 /// quarter turn, so the DXGI rotation is applied as is.
@@ -302,7 +359,8 @@ pub struct Converter {
 }
 
 impl Converter {
-    pub fn new(dev: &Device, dupl: &Duplication, width: u32, height: u32, fps: u32) -> Result<Converter> {
+    /// Reads the duplication's texture, or `pointer`'s when there is one.
+    pub fn new(dev: &Device, dupl: &Duplication, pointer: Option<&WithPointer>, width: u32, height: u32, fps: u32) -> Result<Converter> {
         unsafe {
             let vdevice: ID3D11VideoDevice = dev.device.cast()?;
             let vcontext: ID3D11VideoContext = dev.context.cast()?;
@@ -344,7 +402,7 @@ impl Converter {
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
             };
             let mut input = None;
-            vdevice.CreateVideoProcessorInputView(&dupl.texture, &enumerator, &iv_desc, Some(&mut input))?;
+            vdevice.CreateVideoProcessorInputView(pointer.map_or(&dupl.texture, |p| &p.texture), &enumerator, &iv_desc, Some(&mut input))?;
             let input = input.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
 
             let td = D3D11_TEXTURE2D_DESC {
@@ -376,7 +434,7 @@ impl Converter {
         }
     }
 
-    /// Converts the duplication texture into the next pool surface and returns it.
+    /// Converts the source texture into the next pool surface and returns it.
     pub fn convert(&mut self) -> Result<ID3D11Texture2D> {
         let (tex, view) = &self.pool[self.next];
         self.next = (self.next + 1) % self.pool.len();

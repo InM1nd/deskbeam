@@ -6,7 +6,6 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.provider.Settings;
 import android.util.Log;
-import android.view.Surface;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -19,7 +18,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Finds the Mac, keeps the control connection (protocol §2) and runs the media sockets of a share (§3, §4). Lives
+ * Finds the Mac, keeps the control connection (protocol §2) and opens the media sockets of a share (§3, §4). Lives
  * while the app is on screen: a TV showing something else is not a place to share to.
  */
 final class Link {
@@ -31,10 +30,6 @@ final class Link {
     /** Called on the link's threads. */
     interface Listener {
         void state(State state, String mac);
-
-        void picture(int width, int height);
-
-        void streamEnded();
     }
 
     private static final class Mac {
@@ -45,21 +40,21 @@ final class Link {
 
     private final Context context;
     private final SharedPreferences prefs;
+    private final Screen screen;
     private final Listener listener;
     private final String clientId;
     private final Map<String, Mac> found = new LinkedHashMap<>();
     private String code;
     private volatile boolean closed;
     private Conn control;
-    private Share share;
-    private Surface surface;
     private NsdManager nsd;
     private NsdManager.DiscoveryListener discovery;
 
-    Link(Context context, Listener listener) {
+    Link(Context context, Screen screen, Listener listener) {
         this.context = context;
+        this.screen = screen;
         this.listener = listener;
-        prefs = context.getSharedPreferences("link", Context.MODE_PRIVATE);
+        prefs = prefs(context);
         String id = prefs.getString("clientId", null);
         if (id == null) prefs.edit().putString("clientId", id = UUID.randomUUID().toString()).apply();
         clientId = id;
@@ -78,7 +73,7 @@ final class Link {
         }
         // Off the main thread: a goodbye is network traffic.
         new Thread(() -> {
-            stopShare(true);
+            screen.end(null, true);
             synchronized (this) {
                 if (control != null) control.close();
                 notifyAll();
@@ -90,16 +85,6 @@ final class Link {
         this.code = code;
         if (control != null) control.close();
         notifyAll();
-    }
-
-    /** Null while there is nothing to draw on. */
-    synchronized void setSurface(Surface surface) {
-        this.surface = surface;
-    }
-
-    /** The user pressed Back: the Mac stops sharing. */
-    void endShare() {
-        new Thread(() -> stopShare(true), "viewer-closed").start();
     }
 
     // Finding the Mac
@@ -268,12 +253,12 @@ final class Link {
             control = conn;
         }
         boolean accepted = false;
+        Share share = null;
         Thread pinger = null;
         try {
-            String name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
-            android.graphics.Point size = size();
+            android.graphics.Point size = size(context);
             conn.setReadTimeout(SILENCE_MS);
-            conn.send(Json.of("type", "hello", "role", "control", "clientName", name == null || name.isEmpty() ? "TV" : name,
+            conn.send(Json.of("type", "hello", "role", "control", "clientName", deviceName(context),
                 "version", version(context), "screenWidth", size.x, "screenHeight", size.y, "devicePixelRatio", 1.0,
                 "codecs", new JSONArray().put("hevc").put("h264"), "host", Json.of("available", false, "secureDesktop", false),
                 "deviceType", "tv", "maxFps", 60));
@@ -304,10 +289,12 @@ final class Link {
                         listener.state(State.READY, conn.welcome.deviceName);
                         break;
                     case "stream_start":
-                        startShare(conn, message);
+                        // Quietly: a goodbye on this same connection would end the share that begins.
+                        if (share != null) screen.end(share, false);
+                        share = startShare(conn, message);
                         break;
                     case "stream_stop":
-                        stopShare(false);
+                        if (share != null) screen.end(share, false);
                         break;
                     default: // pong, stream_options, clipboard: nothing for a TV to do
                 }
@@ -318,11 +305,16 @@ final class Link {
         } finally {
             if (pinger != null) pinger.interrupt();
             conn.close();
-            stopShare(false);
+            if (share != null) screen.end(share, false);
             synchronized (this) {
                 control = null;
             }
         }
+    }
+
+    static String deviceName(Context context) {
+        String name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
+        return name == null || name.isEmpty() ? "TV" : name;
     }
 
     static String version(Context context) {
@@ -333,12 +325,16 @@ final class Link {
         }
     }
 
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("link", Context.MODE_PRIVATE);
+    }
+
     /**
-     * What the Mac should send. 1440p: sharper than 1080p on a 4K panel, and still 7 ms in the decoder and a steady
+     * What a Mac or a PC should send. 1440p: sharper than 1080p on a 4K panel, and still 7 ms in the decoder and a steady
      * 60 fps over Wi-Fi (TCL G08). {@code am start … --ei height 2160} tries another size.
      */
-    private android.graphics.Point size() {
-        int height = prefs.getInt("height", 1440);
+    static android.graphics.Point size(Context context) {
+        int height = prefs(context).getInt("height", 1440);
         return new android.graphics.Point(height * 16 / 9, height);
     }
 
@@ -348,125 +344,41 @@ final class Link {
 
     // Share
 
-    /** The media sockets of one share, a thread each. */
-    private final class Share {
-        final Conn control;
-        final String token, host;
-        final int port;
-        final Surface surface;
-        volatile boolean over;
-        Conn video, audio;
-
-        Share(Conn control, JSONObject start, Surface surface) {
-            this.control = control;
-            token = start.optString("sessionToken");
-            host = control.host();
-            port = start.optInt("wsPort", control.port());
-            this.surface = surface;
+    private Share startShare(Conn conn, JSONObject message) {
+        Share share = screen.begin(10, () -> sendViewerClosed(conn));
+        if (share == null) {
+            sendViewerClosed(conn);
+            return null;
         }
-
-        void start() {
-            new Thread(this::video, "video").start();
-            new Thread(this::audio, "audio").start();
-        }
-
-        private Conn open(String role) throws IOException {
-            Conn conn = Conn.open(host, port, clientId, control.welcome.deviceId, Noise.hex(prefs.getString("secret", "")), null);
-            conn.send(Json.of("type", "hello", "role", role, "sessionToken", token));
-            synchronized (this) {
-                if (role.equals("video")) video = conn;
-                else audio = conn;
-                if (over) conn.close();
-            }
-            return conn;
-        }
-
-        private void video() {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
-            Video decoder = null;
+        String token = message.optString("sessionToken");
+        int port = message.optInt("wsPort", conn.port());
+        new Thread(() -> {
             try {
-                Conn conn = open("video");
-                // Acks and requests leave the decoder's thread through a queue: a full socket must not stall the picture.
-                java.util.concurrent.ExecutorService sender = java.util.concurrent.Executors.newSingleThreadExecutor();
-                try {
-                    decoder = new Video(surface, message -> sender.execute(() -> {
-                        try {
-                            conn.send(message);
-                        } catch (IOException e) {
-                            conn.close();
-                        }
-                    }));
-                    while (!over) {
-                        conn.read();
-                        if (conn.kind == Conn.MEDIA) {
-                            decoder.frame(conn.data, conn.offset, conn.length);
-                            continue;
-                        }
-                        JSONObject message = conn.json();
-                        if (!"video_config".equals(message.optString("type"))) continue;
-                        int width = message.optInt("width"), height = message.optInt("height");
-                        if (width < 16 || height < 16 || width > 8192 || height > 8192) throw new IOException("bad size");
-                        decoder.configure(message);
-                        listener.picture(width, height);
-                    }
-                } finally {
-                    if (decoder != null) decoder.release();
-                    sender.shutdown();
-                }
-            } catch (IOException | InterruptedException e) {
-                if (!over) Log.w(TAG, "video ended: " + e);
-            }
-            // The picture is the share: without it the Mac has nobody watching.
-            if (!over) stopShare(true);
-        }
-
-        private void audio() {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
-            Sound sound = new Sound();
-            try {
-                Conn conn = open("audio");
-                while (!over) {
-                    conn.read();
-                    if (conn.kind == Conn.MEDIA) sound.packet(conn.data, conn.offset, conn.length);
-                }
+                share.video(open(conn, port, "video", token));
             } catch (IOException e) {
-                if (!over) Log.w(TAG, "audio ended: " + e);
-            } finally {
-                sound.release();
+                Log.w(TAG, "video: " + e);
+                screen.end(share, true);
             }
-        }
-
-        synchronized void stop() {
-            over = true;
-            if (video != null) video.close();
-            if (audio != null) audio.close();
-        }
+        }, "video").start();
+        new Thread(() -> {
+            try {
+                share.audio(open(conn, port, "audio", token));
+            } catch (IOException e) {
+                Log.w(TAG, "audio: " + e);
+            }
+        }, "audio").start();
+        return share;
     }
 
-    private void startShare(Conn conn, JSONObject message) {
-        stopShare(false);
-        Share started;
-        synchronized (this) {
-            if (surface == null || closed) {
-                started = null;
-            } else {
-                started = share = new Share(conn, message, surface);
-            }
+    private Conn open(Conn control, int port, String role, String token) throws IOException {
+        Conn conn = Conn.open(control.host(), port, clientId, control.welcome.deviceId, Noise.hex(prefs.getString("secret", "")), null);
+        try {
+            conn.send(Json.of("type", "hello", "role", role, "sessionToken", token));
+        } catch (IOException e) {
+            conn.close();
+            throw e;
         }
-        if (started != null) started.start();
-        else sendViewerClosed(conn);
-    }
-
-    private void stopShare(boolean tellMac) {
-        Share ended;
-        synchronized (this) {
-            ended = share;
-            share = null;
-        }
-        if (ended == null) return;
-        if (tellMac) sendViewerClosed(ended.control);
-        ended.stop();
-        listener.streamEnded();
+        return conn;
     }
 
     private static void sendViewerClosed(Conn conn) {

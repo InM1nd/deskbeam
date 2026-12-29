@@ -213,25 +213,26 @@ unsafe fn video_type(subtype: GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedia
 
 impl Encoder {
     /// The first hardware encoder of the device's adapter that takes `codec` at this size and rate.
-    /// `sink` receives every access unit.
-    pub fn open(codec: Codec, dev: &Device, luid: LUID, width: u32, height: u32, fps: u32, sink: Sink) -> Result<Encoder> {
+    /// `sink` receives every access unit. `fast`: sooner rather than finer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(codec: Codec, dev: &Device, luid: LUID, width: u32, height: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
         let hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-        Encoder::first(hw, Some(luid), true, codec, dev, width, height, fps, sink)
+        Encoder::first(hw, Some(luid), true, codec, dev, width, height, fps, fast, sink)
     }
 
     /// Microsoft's software H.264 encoder (fed CPU copies of the NV12 surfaces of `dev`): the last resort.
     pub fn open_software(dev: &Device, width: u32, height: u32, fps: u32, sink: Sink) -> Result<Encoder> {
         let sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-        Encoder::first(sw, None, false, Codec::H264, dev, width, height, fps, sink)
+        Encoder::first(sw, None, false, Codec::H264, dev, width, height, fps, false, sink)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn first(flags: MFT_ENUM_FLAG, luid: Option<LUID>, hardware: bool, codec: Codec, dev: &Device, w: u32, h: u32, fps: u32, sink: Sink) -> Result<Encoder> {
+    fn first(flags: MFT_ENUM_FLAG, luid: Option<LUID>, hardware: bool, codec: Codec, dev: &Device, w: u32, h: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
         let mut last: windows::core::Error = windows::core::Error::new(E_FAIL, "no encoder installed");
         unsafe {
             for a in activates(MFT_CATEGORY_VIDEO_ENCODER, flags, codec, luid) {
                 let name = friendly_name(&a);
-                match Encoder::setup(&a, codec, dev, hardware, w, h, fps, sink.clone()) {
+                match Encoder::setup(&a, codec, dev, hardware, w, h, fps, fast, sink.clone()) {
                     Ok(mut e) => {
                         e.name = name;
                         return Ok(e);
@@ -249,7 +250,7 @@ impl Encoder {
 
     /// `hardware`: an async MFT fed D3D11 textures; otherwise a sync MFT fed CPU copies made on `dev`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn setup(a: &IMFActivate, codec: Codec, dev: &Device, hardware: bool, w: u32, h: u32, fps: u32, sink: Sink) -> Result<Encoder> {
+    unsafe fn setup(a: &IMFActivate, codec: Codec, dev: &Device, hardware: bool, w: u32, h: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
         let mft: IMFTransform = a.ActivateObject()?;
         let attrs = mft.GetAttributes()?;
         let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
@@ -275,6 +276,11 @@ impl Encoder {
             set_api(api, &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bitrate));
             set_api(api, &CODECAPI_AVEncCommonMaxBitRate, VARIANT::from(bitrate));
             set_api(api, &CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
+            if fast {
+                // Balanced. AMD's default is its finest and slowest: 7.8 ms a frame at 1440p on an RX 9070 XT, against
+                // 3.9 ms here and 3.4 ms at 0, the fastest.
+                set_api(api, &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(50u32));
+            }
             // Long GOP: recovery is on demand (request_keyframe), so periodic IDRs only cost bandwidth.
             set_api(api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from((fps * 600).min(0xFFFF)));
         }

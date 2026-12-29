@@ -25,6 +25,8 @@ pub struct PcStart {
     pub audio: bool,
     /// A `pc_config` monitor id; None = the primary monitor.
     pub monitor: Option<String>,
+    /// The largest picture the receiver wants (§7); None = the desktop's own size.
+    pub max_size: Option<(u32, u32)>,
 }
 
 /// True for a 32-character hex session token.
@@ -55,6 +57,10 @@ impl PcStart {
             fps,
             audio: m.audio.unwrap_or(true),
             monitor: m.monitor.clone().filter(|id| !id.trim().is_empty()),
+            max_size: match (m.max_width, m.max_height) {
+                (Some(w), Some(h)) => Some((w.clamp(320, 7680) as u32, h.clamp(180, 4320) as u32)),
+                _ => None,
+            },
         })
     }
 }
@@ -166,13 +172,62 @@ pub fn bitrate(codec: Codec, width: u32, height: u32, fps: u32) -> u32 {
 }
 
 /// Encoded size for a desktop: the desktop itself, scaled down (aspect kept, even dimensions) when it is above
-/// 4K's pixel count, which hardware encoders and the Mac's decoder are sure to handle.
-pub fn encode_size(width: u32, height: u32) -> (u32, u32) {
+/// 4K's pixel count, which hardware encoders and the Mac's decoder are sure to handle, or does not fit into `max`.
+pub fn encode_size(width: u32, height: u32, max: Option<(u32, u32)>) -> (u32, u32) {
     const MAX_PIXELS: f64 = 3840.0 * 2160.0;
     let px = width as f64 * height as f64;
     let s = if px > MAX_PIXELS { (MAX_PIXELS / px).sqrt() } else { 1.0 };
+    let s = max.map_or(s, |(w, h)| s.min(w as f64 / width as f64).min(h as f64 / height as f64));
     let even = |v: f64| ((v as u32) & !1).max(2);
     (even(width as f64 * s), even(height as f64 * s))
+}
+
+/// Frames sent and not yet shown, by the receiver's `frame_ack`s. The socket alone does not tell: during a Wi-Fi
+/// stall it takes a dozen frames into its buffers, and all of them are delay once the stall is over. A receiver that
+/// never acks is not limited.
+#[derive(Default)]
+pub struct InFlight {
+    /// Frames shown so far, and when that last changed.
+    shown: Option<(u32, u64)>,
+}
+
+/// At 60 fps a frame is shown some 15 ms after it was sent: more than this many on the way means a queue.
+pub const MAX_IN_FLIGHT: u32 = 3;
+/// Without an ack for this long the count is taken as wrong (a decoder that restarted never shows what it was given).
+pub const ACK_TIMEOUT_US: u64 = 500_000;
+
+impl InFlight {
+    pub fn ack(&mut self, seq: u32, now_us: u64) {
+        let shown = seq.wrapping_add(1);
+        // Never backwards.
+        if self.shown.is_none_or(|(s, _)| shown.wrapping_sub(s) as i32 > 0) {
+            self.shown = Some((shown, now_us));
+        }
+    }
+
+    /// May another frame go out? `sent`: frames sent so far.
+    pub fn room(&mut self, sent: u32, now_us: u64) -> bool {
+        let Some((shown, at)) = self.shown else { return true };
+        let waiting = sent.wrapping_sub(shown) as i32;
+        if waiting < MAX_IN_FLIGHT as i32 {
+            if waiting <= 0 {
+                self.shown = Some((shown, now_us)); // nothing to wait for: the timeout starts with the next frame
+            }
+            return true;
+        }
+        if now_us.saturating_sub(at) > ACK_TIMEOUT_US {
+            self.forget(sent, now_us);
+            return true;
+        }
+        false
+    }
+
+    /// The receiver starts over (`request_keyframe`): nothing sent before counts.
+    pub fn forget(&mut self, sent: u32, now_us: u64) {
+        if self.shown.is_some() {
+            self.shown = Some((sent, now_us));
+        }
+    }
 }
 
 /// When to encode. Capture always keeps only the newest texture; this decides whether that texture is encoded
@@ -218,6 +273,9 @@ impl Pacer {
     }
 
     /// The texture was handed to the encoder; returns whether it must be a keyframe.
+    ///
+    /// The next one is due an interval after this one *was* due, not after it was done: otherwise every wake-up's
+    /// lateness adds up, and 60 fps become 57 on a 60 Hz screen. One that is a whole interval late starts a new grid.
     pub fn encoded(&mut self, now_us: u64) -> bool {
         if self.dirty {
             self.dirty = false;
@@ -225,7 +283,8 @@ impl Pacer {
         } else {
             self.repeats = self.repeats.saturating_sub(1);
         }
-        self.last_us = Some(now_us);
+        let due = self.last_us.map_or(now_us, |t| t + self.interval_us);
+        self.last_us = Some(if now_us < due + self.interval_us { due.min(now_us) } else { now_us });
         std::mem::take(&mut self.key)
     }
 }
@@ -243,7 +302,9 @@ mod tests {
     #[test]
     fn parses_pc_start() {
         let s = start(&format!(r#"{{"type":"pc_start","sessionToken":"{TOKEN}","wsPort":57820,"codecs":["hevc","h264"],"fps":120,"audio":false,"monitor":null}}"#)).unwrap();
-        assert_eq!(s, PcStart { session_token: TOKEN.into(), ws_port: Some(57820), codecs: vec![Codec::Hevc, Codec::H264], fps: 120, audio: false, monitor: None });
+        assert_eq!(s, PcStart { session_token: TOKEN.into(), ws_port: Some(57820), codecs: vec![Codec::Hevc, Codec::H264], fps: 120, audio: false, monitor: None, max_size: None });
+        let s = start(&format!(r#"{{"type":"pc_start","sessionToken":"{TOKEN}","maxWidth":2560,"maxHeight":-5}}"#)).unwrap();
+        assert_eq!(s.max_size, Some((2560, 180)));
         let s = start(&format!(r#"{{"type":"pc_start","sessionToken":"{TOKEN}","codecs":["av1","H264","h264","hevc10"],"fps":1e9,"monitor":"\\\\.\\DISPLAY2"}}"#)).unwrap();
         assert_eq!((s.codecs, s.fps, s.audio, s.ws_port), (vec![Codec::H264], 240, true, None));
         assert_eq!(s.monitor.as_deref(), Some(r"\\.\DISPLAY2"));
@@ -336,12 +397,55 @@ mod tests {
 
     #[test]
     fn encode_sizes() {
-        assert_eq!(encode_size(2560, 1440), (2560, 1440));
-        assert_eq!(encode_size(3840, 2160), (3840, 2160));
-        assert_eq!(encode_size(1366, 768), (1366, 768));
-        assert_eq!(encode_size(1365, 767), (1364, 766));
-        let (w, h) = encode_size(5120, 2880);
+        assert_eq!(encode_size(2560, 1440, None), (2560, 1440));
+        assert_eq!(encode_size(3840, 2160, None), (3840, 2160));
+        assert_eq!(encode_size(1366, 768, None), (1366, 768));
+        assert_eq!(encode_size(1365, 767, None), (1364, 766));
+        let (w, h) = encode_size(5120, 2880, None);
+        assert_eq!(encode_size(3840, 2160, Some((2560, 1440))), (2560, 1440));
+        assert_eq!(encode_size(3440, 1440, Some((2560, 1440))), (2560, 1070));
+        assert_eq!(encode_size(1920, 1080, Some((2560, 1440))), (1920, 1080), "never scaled up");
         assert!(w * h <= 3840 * 2160 && w % 2 == 0 && h % 2 == 0 && (w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn late_wakeups_do_not_add_up() {
+        let mut p = Pacer::new(60);
+        let (mut now, mut count) = (0u64, 0);
+        while now < 1_000_000 {
+            p.captured();
+            assert!(p.should_encode(now, 0));
+            p.encoded(now);
+            count += 1;
+            now += p.wait_us(now).unwrap() + 900; // each wake-up 0.9 ms late
+        }
+        assert!((59..=61).contains(&count), "{count} frames in a second");
+        // After a pause no burst makes up for it.
+        p.encoded(5_000_000);
+        assert_eq!(p.wait_us(5_000_000), Some(16_666));
+    }
+
+    #[test]
+    fn frames_in_flight() {
+        let mut f = InFlight::default();
+        assert!(f.room(1000, 0), "no acks, no limit");
+        f.ack(9, 0); // frames 0..=9 shown
+        assert!(f.room(12, 1_000));
+        assert!(!f.room(13, 1_000));
+        f.ack(4, 2_000); // late and older: ignored
+        assert!(!f.room(13, 2_000));
+        f.ack(10, 3_000);
+        assert!(f.room(13, 3_000));
+        assert!(!f.room(14, 400_000));
+        assert!(f.room(14, 600_000), "the timeout lets the stream go on");
+        assert!(!f.room(17, 600_001));
+        f.forget(17, 600_002);
+        assert!(f.room(19, 600_003));
+        // A quiet screen is no missing ack.
+        f.ack(18, 700_000);
+        assert!(f.room(19, 9_000_000));
+        assert!(!f.room(22, 9_000_001));
+        f.ack(u32::MAX, 9_000_002);
     }
 
     #[test]

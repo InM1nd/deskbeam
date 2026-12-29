@@ -6,6 +6,9 @@ use serde_json::json;
 
 pub const SERVICE_TYPE: &str = "_deskbeam._tcp.local.";
 pub const DEFAULT_PORT: u16 = 57820;
+/// Protocol §7: a TV showing DeskBeam, waiting for a PC.
+pub const TV_SERVICE_TYPE: &str = "_deskbeam-tv._tcp.local.";
+pub const TV_PORT: u16 = 57821;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -90,6 +93,16 @@ pub fn hello_audio(session_token: &str) -> String {
 /// Protocol §6.2 / §6.3: the Open PC media sockets.
 pub fn hello_pc(role: &str, session_token: &str) -> String {
     json!({ "type": "hello", "role": role, "sessionToken": session_token }).to_string()
+}
+
+/// Protocol §7.1: the first message to a TV.
+pub fn hello_tv(client_name: &str, version: &str) -> String {
+    json!({ "type": "hello", "role": "control", "clientName": client_name, "version": version }).to_string()
+}
+
+/// Protocol §7.2: asks the TV for a `pc_start`.
+pub fn share_start(audio: bool) -> String {
+    json!({ "type": "share_start", "audio": audio }).to_string()
 }
 
 pub fn pc_stop() -> String {
@@ -263,6 +276,11 @@ pub struct Inbound {
     /// pc_start / pc_options: a `pc_config` monitor id (`null` = the primary one).
     pub monitor: Option<String>,
     pub message: Option<String>,
+    /// pc_start (§7): the largest picture the TV wants.
+    pub max_width: Option<i64>,
+    pub max_height: Option<i64>,
+    /// frame_ack: the last frame shown.
+    pub seq: Option<u32>,
 }
 
 impl Inbound {

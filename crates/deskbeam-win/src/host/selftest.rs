@@ -115,8 +115,8 @@ pub fn run() -> i32 {
                 }
             }
             let lit = if lit(&dev, &dupl)? { "yes" } else { "no" };
-            let (w, h) = pc::encode_size(o.rect.width() as u32, o.rect.height() as u32);
-            Converter::new(&dev, &dupl, w, h, 60)?.convert()?;
+            let (w, h) = pc::encode_size(o.rect.width() as u32, o.rect.height() as u32, None);
+            Converter::new(&dev, &dupl, None, w, h, 60)?.convert()?;
             Ok(format!(
                 "panel {}x{} rotation {}, frame texture {:?} -> NV12 {w}x{h}, first picture {}, not black: {lit}",
                 dupl.width,
@@ -175,11 +175,16 @@ pub fn run() -> i32 {
         pointer.len()
     );
 
-    let (w, h) = pc::encode_size(output.rect.width() as u32, output.rect.height() as u32);
+    let (w, h) = pc::encode_size(output.rect.width() as u32, output.rect.height() as u32, None);
     let fps = 60.min(capture::refresh_hz(&output.id));
     let mut failed = false;
-    for (label, codec, software) in [("hevc", Codec::Hevc, false), ("h264", Codec::H264, false), ("h264 software", Codec::H264, true)] {
-        let mut conv = match Converter::new(&dev, &dupl, w, h, fps) {
+    for (label, codec, software, fast) in [
+        ("hevc", Codec::Hevc, false, false),
+        ("hevc for a TV", Codec::Hevc, false, true),
+        ("h264", Codec::H264, false, false),
+        ("h264 software", Codec::H264, true, false),
+    ] {
+        let mut conv = match Converter::new(&dev, &dupl, None, w, h, fps) {
             Ok(c) => c,
             Err(e) => {
                 println!("FAIL colour conversion {w}x{h}: {e}");
@@ -190,7 +195,7 @@ pub fn run() -> i32 {
         let sink = Arc::new(move |e: Encoded| {
             let _ = tx.send((e, Instant::now()));
         });
-        let enc = if software { Encoder::open_software(&dev, w, h, fps, sink) } else { Encoder::open(codec, &dev, output.luid, w, h, fps, sink) };
+        let enc = if software { Encoder::open_software(&dev, w, h, fps, sink) } else { Encoder::open(codec, &dev, output.luid, w, h, fps, fast, sink) };
         let mut enc = match enc {
             Ok(e) => e,
             Err(e) => {
@@ -256,7 +261,7 @@ pub fn run() -> i32 {
         Ok(f) => {
             let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let p = packets.clone();
-            let lb = loopback::Loopback::spawn(true, Instant::now(), move |_| {
+            let lb = loopback::Loopback::spawn(Arc::new(std::sync::atomic::AtomicBool::new(true)), Instant::now(), move |_| {
                 p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             });
             std::thread::sleep(Duration::from_millis(500));

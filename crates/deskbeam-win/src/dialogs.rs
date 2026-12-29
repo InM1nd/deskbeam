@@ -1,4 +1,4 @@
-//! "Pair with Mac" and "Settings": dark Windows 11 (Fluent) windows built in code.
+//! "Pair with Mac / TV" and "Settings": dark Windows 11 (Fluent) windows built in code.
 //!
 //! The window paints its own background, rounded cards, text, badges and input fields (double-buffered,
 //! anti-aliased via `paint::Canvas`). Pill toggles and buttons are owner-drawn BUTTON controls, so focus, Tab,
@@ -10,8 +10,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use deskbeam_core::endpoint::{format_host, parse_host_port, Endpoint, Source};
+use deskbeam_core::protocol::{DEFAULT_PORT, TV_PORT};
 use deskbeam_core::secure;
-use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -28,7 +28,6 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::display;
-use crate::network::NetCmd;
 use crate::paint::{palette, Canvas, Rgb};
 use crate::storage::{self, Store};
 use crate::ui::{self, Status, UiEvent};
@@ -552,16 +551,52 @@ fn with_form<R>(hwnd: HWND, f: impl FnOnce(&mut Form) -> R) -> Option<R> {
     }
 }
 
-// ------------------------------------------------------------------ Pair with Mac
+// ------------------------------------------------------------------ Pair with Mac / TV
+
+/// What the pairing dialog says about the device on the other side.
+pub struct Peer {
+    window: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    caption: &'static str,
+    address: &'static str,
+    searching: &'static str,
+    choose: &'static str,
+    port: u16,
+}
+
+pub static MAC: Peer = Peer {
+    window: "Pair with Mac",
+    title: "Pair with your Mac",
+    hint: "In Cyclop on your Mac, start DeskBeam pairing, then enter the 12-character code it shows.",
+    caption: "MAC",
+    address: "192.168.1.42:57820 or my-mac.tailnet.ts.net",
+    searching: "Searching for Macs on this network… (or enter the address)",
+    choose: "Choose a Mac or enter its address.",
+    port: DEFAULT_PORT,
+};
+
+pub static TV: Peer = Peer {
+    window: "Pair with TV",
+    title: "Share this screen to your TV",
+    hint: "Open DeskBeam on the TV and choose Connect a PC, then enter the 12-character code it shows.",
+    caption: "TV",
+    address: "192.168.1.50",
+    searching: "Searching for TVs with DeskBeam open… (or enter the address)",
+    choose: "Choose a TV or enter its address.",
+    port: TV_PORT,
+};
 
 struct PairDialog {
     form: Form,
+    peer: &'static Peer,
     combo: HWND,
     host: HWND,
     code: HWND,
     pair: HWND,
     items: Vec<Endpoint>,
-    net: UnboundedSender<NetCmd>,
+    /// Host, port, code.
+    pair_with: Box<dyn Fn(String, u16, String)>,
     busy: bool,
 }
 
@@ -569,22 +604,25 @@ pub fn pair_open() -> bool {
     PAIR_HWND.with(Cell::get) != 0
 }
 
-pub fn open_pair(net: UnboundedSender<NetCmd>, discovered: Vec<Endpoint>, pending: Option<Endpoint>) {
+pub fn open_pair(peer: &'static Peer, pair_with: Box<dyn Fn(String, u16, String)>, discovered: Vec<Endpoint>, pending: Option<Endpoint>) {
     let existing = PAIR_HWND.with(Cell::get);
     if existing != 0 {
-        let h = HWND(existing as *mut c_void);
-        show(h, h);
-        return;
+        if with_pair(|d| std::ptr::eq(d.peer, peer)).unwrap_or(true) {
+            let h = HWND(existing as *mut c_void);
+            show(h, h);
+            return;
+        }
+        close_pair(); // it asks about the other kind of device
     }
-    let Some(mut f) = Form::new("Pair with Mac", 440.0, 452.0) else { return };
-    f.label(0, 24.0, 20.0, 392.0, 30.0, "Pair with your Mac", Text::Title, palette::TEXT);
-    f.label(0, 24.0, 54.0, 392.0, 40.0, "In Cyclop on your Mac, start DeskBeam pairing, then enter the 12-character code it shows.", Text::Small, palette::MUTED);
+    let Some(mut f) = Form::new(peer.window, 440.0, 452.0) else { return };
+    f.label(0, 24.0, 20.0, 392.0, 30.0, peer.title, Text::Title, palette::TEXT);
+    f.label(0, 24.0, 54.0, 392.0, 40.0, peer.hint, Text::Small, palette::MUTED);
 
     f.card(20.0, 100.0, 400.0, 240.0);
-    f.label(0, 36.0, 114.0, 368.0, 16.0, "MAC", Text::Caption, palette::MUTED);
+    f.label(0, 36.0, 114.0, 368.0, 16.0, peer.caption, Text::Caption, palette::MUTED);
     let combo = f.combo(ID_COMBO, 36.0, 134.0, 368.0);
     f.label(0, 36.0, 180.0, 368.0, 16.0, "OR ADDRESS", Text::Caption, palette::MUTED);
-    let host = f.field(ID_HOST, 36.0, 200.0, 368.0, 36.0, "", "192.168.1.42:57820 or my-mac.tailnet.ts.net", 0, false);
+    let host = f.field(ID_HOST, 36.0, 200.0, 368.0, 36.0, "", peer.address, 0, false);
     f.label(0, 36.0, 248.0, 368.0, 16.0, "PAIRING CODE", Text::Caption, palette::MUTED);
     // Any case, spaces and dashes (typed or pasted) are accepted; secure::normalize_code checks the rest.
     let code = f.field(ID_CODE, 36.0, 268.0, 368.0, 56.0, "", "XXXX-XXXX-XXXX", ES_UPPERCASE | ES_CENTER, true);
@@ -595,7 +633,7 @@ pub fn open_pair(net: UnboundedSender<NetCmd>, discovered: Vec<Endpoint>, pendin
     let pair = f.button(ID_OK, true, "Pair", 320.0, 398.0, 100.0, 36.0, palette::BG);
 
     let hwnd = f.hwnd;
-    let mut d = PairDialog { form: f, combo, host, code, pair, items: Vec::new(), net, busy: false };
+    let mut d = PairDialog { form: f, peer, combo, host, code, pair, items: Vec::new(), pair_with, busy: false };
     d.set_items(discovered, pending.as_ref());
     PAIR_HWND.with(|c| c.set(hwnd.0 as isize));
     PAIR.with(|p| *p.borrow_mut() = Some(d));
@@ -632,7 +670,7 @@ impl PairDialog {
         self.items = list;
         let empty_status = self.form.labels.iter().any(|l| l.id == ID_STATUS && l.text.is_empty());
         if self.items.is_empty() && empty_status {
-            self.status("Searching for Macs on this network… (or enter the address)", palette::MUTED);
+            self.status(self.peer.searching, palette::MUTED);
         }
     }
 
@@ -641,13 +679,14 @@ impl PairDialog {
             return;
         }
         let Some(code) = secure::normalize_code(&text_of(self.code)) else {
-            self.status("Enter the 12-character code shown on your Mac, e.g. K7QM-2XWP-D4NR.", palette::DANGER);
+            self.status("Enter the 12-character code, e.g. K7QM-2XWP-D4NR.", palette::DANGER);
             return;
         };
         let manual = text_of(self.host);
         let target = if !manual.trim().is_empty() {
             match parse_host_port(&manual) {
-                Some((h, p)) => Endpoint::new(&h, p, Source::Manual),
+                // The parser fills in the Mac's port when none was typed.
+                Some((h, p)) => Endpoint::new(&h, if p == DEFAULT_PORT { self.peer.port } else { p }, Source::Manual),
                 None => {
                     self.status("Invalid address. Use host or host:port, e.g. 192.168.1.42:57820.", palette::DANGER);
                     return;
@@ -658,7 +697,7 @@ impl PairDialog {
             match (i >= 0).then(|| self.items.get(i as usize)).flatten() {
                 Some(e) => e.clone(),
                 None => {
-                    self.status("Choose a Mac or enter its address.", palette::DANGER);
+                    self.status(self.peer.choose, palette::DANGER);
                     return;
                 }
             }
@@ -666,16 +705,23 @@ impl PairDialog {
         self.busy = true;
         enable(self.pair, false);
         self.status(&format!("Pairing with {}…", target.label()), palette::ACCENT);
-        let _ = self.net.send(NetCmd::Pair { host: target.host, port: target.port, code });
+        (self.pair_with)(target.host, target.port, code);
     }
 }
 
-pub fn pair_update_list(list: Vec<Endpoint>) {
-    with_pair(|d| d.set_items(list, None));
+pub fn pair_update_list(peer: &'static Peer, list: Vec<Endpoint>) {
+    with_pair(|d| {
+        if std::ptr::eq(d.peer, peer) {
+            d.set_items(list, None);
+        }
+    });
 }
 
 pub fn pair_pending(endpoint: &Endpoint) {
     with_pair(|d| {
+        if !std::ptr::eq(d.peer, &MAC) {
+            return;
+        }
         let list = d.items.clone();
         d.set_items(list, Some(endpoint));
     });

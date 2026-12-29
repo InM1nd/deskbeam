@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use deskbeam_core::cursor;
 use deskbeam_core::frames;
 use deskbeam_core::layout::Rect;
-use deskbeam_core::pc::{self, Pacer, PcStart};
+use deskbeam_core::pc::{self, InFlight, Pacer, PcStart};
 use deskbeam_core::protocol::{self, Codec, CursorImage, PcConfig};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::capture::{self, Converter, Device, Duplication, Next, Output, Pointer};
+use super::capture::{self, Converter, Device, Duplication, Next, Output, Pointer, WithPointer};
 use super::encode::{Encoded, Encoder, Sink};
 use crate::storage::log;
 
@@ -50,6 +50,8 @@ pub enum Out {
 pub enum Cmd {
     Keyframe,
     Monitor(String),
+    /// `frame_ack`: the receiver showed this frame.
+    Ack(u32),
 }
 
 /// State shared with the session's other parts.
@@ -70,6 +72,8 @@ const FIRST_PICTURE: Duration = Duration::from_millis(250);
 struct Pipeline {
     output: Output,
     dupl: Duplication,
+    /// For a TV.
+    pointer: Option<WithPointer>,
     conv: Converter,
     // Dropped last: joining its event thread flushes every frame it still had into the channel.
     enc: Encoder,
@@ -78,7 +82,7 @@ struct Pipeline {
 }
 
 /// Device on the output's adapter, duplication, converter and the first encoder the Mac can decode.
-fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, sink: &Sink) -> Result<Pipeline, Failure> {
+fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, tv: bool, sink: &Sink) -> Result<Pipeline, Failure> {
     let list = capture::outputs().map_err(|e| Failure::new("capture_failed", format!("Listing displays failed: {e}")))?;
     let output = capture::pick(&list, want).ok_or_else(|| Failure::new("capture_failed", "No display is attached."))?.clone();
     let dev = capture::device_on(&output.adapter).map_err(|e| Failure::new("capture_failed", format!("Direct3D 11 on {} failed: {e}", output.adapter_name)))?;
@@ -89,13 +93,15 @@ fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, sink: &Sink) 
             Failure::new("capture_failed", format!("Desktop Duplication of {} failed: {e}", output.id))
         }
     })?;
-    let (w, h) = pc::encode_size(output.rect.width().max(2) as u32, output.rect.height().max(2) as u32);
+    let (w, h) = pc::encode_size(output.rect.width().max(2) as u32, output.rect.height().max(2) as u32, start.max_size);
     let fps = start.fps.min(capture::refresh_hz(&output.id)).max(1);
-    let conv = Converter::new(&dev, &dupl, w, h, fps).map_err(|e| Failure::new("capture_failed", format!("Colour conversion failed: {e}")))?;
+    let conversion = |e| Failure::new("capture_failed", format!("Colour conversion failed: {e}"));
+    let pointer = if tv { Some(WithPointer::new(&dev, &dupl).map_err(conversion)?) } else { None };
+    let conv = Converter::new(&dev, &dupl, pointer.as_ref(), w, h, fps).map_err(conversion)?;
 
     let mut enc = None;
     for &codec in &start.codecs {
-        match Encoder::open(codec, &dev, output.luid, w, h, fps, sink.clone()) {
+        match Encoder::open(codec, &dev, output.luid, w, h, fps, tv, sink.clone()) {
             Ok(e) => {
                 enc = Some(e);
                 break;
@@ -117,7 +123,7 @@ fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, sink: &Sink) 
         monitors: capture::monitors(&list),
         secure_desktop,
     };
-    Ok(Pipeline { output, dupl, conv, enc, _dev: dev, config })
+    Ok(Pipeline { output, dupl, pointer, conv, enc, _dev: dev, config })
 }
 
 /// Cursor messages for §5.1: the bitmap goes with the first use of each hash on this socket only.
@@ -162,7 +168,7 @@ impl Cursor {
 fn pause(cmds: &Receiver<Cmd>, want: &mut Option<String>, time: Duration) -> bool {
     match cmds.recv_timeout(time) {
         Ok(Cmd::Monitor(id)) => *want = Some(id),
-        Ok(Cmd::Keyframe) | Err(RecvTimeoutError::Timeout) => {} // a rebuild starts with a keyframe anyway
+        Ok(Cmd::Keyframe | Cmd::Ack(_)) | Err(RecvTimeoutError::Timeout) => {} // a rebuild starts with a keyframe anyway
         Err(RecvTimeoutError::Disconnected) => return false,
     }
     true
@@ -174,7 +180,8 @@ fn micros(epoch: Instant) -> u64 {
 
 /// Runs until `cmds` is disconnected, the writer is gone, or the session fails (then `Out::Failed` is the last
 /// message).
-pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
+#[allow(clippy::too_many_arguments)]
+pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
     // Frames encoded so far (also the next sequence number).
     let seq = Arc::new(AtomicU32::new(0));
     let sink: Sink = {
@@ -190,6 +197,7 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
     let mut want = start.monitor.clone();
     let mut sent_config: Option<PcConfig> = None;
     let mut cursor = Cursor::default();
+    let mut flight = InFlight::default();
     let mut retries = 0u32;
     let mut fault: Option<Failure> = None;
     let mut denied_since: Option<Instant> = None;
@@ -205,7 +213,7 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
                 return;
             }
         }
-        let mut p = match open(want.as_deref(), &start, secure_desktop, &sink) {
+        let mut p = match open(want.as_deref(), &start, secure_desktop, tv, &sink) {
             Ok(p) => p,
             Err(f) => {
                 // At the start there is no session yet: report right away. Later the desktop may come back (the
@@ -235,12 +243,17 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
         }
         let mut pacer = Pacer::new(p.config.fps);
         pacer.keyframe();
+        flight.forget(first_seq, micros(epoch));
         let mut pointer = Vec::new();
 
         loop {
             loop {
                 match cmds.try_recv() {
-                    Ok(Cmd::Keyframe) => pacer.keyframe(),
+                    Ok(Cmd::Keyframe) => {
+                        pacer.keyframe();
+                        flight.forget(seq.load(Ordering::Relaxed), micros(epoch));
+                    }
+                    Ok(Cmd::Ack(n)) => flight.ack(n, micros(epoch)),
                     Ok(Cmd::Monitor(id)) => {
                         if !id.eq_ignore_ascii_case(&p.output.id) && p.config.monitors.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
                             want = Some(id);
@@ -265,7 +278,8 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
             }
             // The texture is black until the duplication delivers its first picture: do not encode that.
             let hold = !pictured && opened.elapsed() < FIRST_PICTURE;
-            let can = !hold && p.enc.ready() && shared.outstanding.load(Ordering::Acquire) < pc::MAX_OUTSTANDING;
+            let room = flight.room(seq.load(Ordering::Relaxed), micros(epoch));
+            let can = !hold && room && p.enc.ready() && shared.outstanding.load(Ordering::Acquire) < pc::MAX_OUTSTANDING;
             let timeout_ms = match pacer.wait_us(micros(epoch)) {
                 Some(0) if can => 0,
                 Some(0) => 2, // due, but the socket or the encoder is behind: look again shortly
@@ -277,7 +291,8 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
                     pictured = true;
                     pacer.captured();
                 }
-                Ok(Next::Idle) => {}
+                Ok(Next::Pointer) if tv => pacer.captured(),
+                Ok(Next::Idle | Next::Pointer) => {}
                 Ok(Next::Lost) => continue 'rebuild,
                 Err(e) => {
                     log(&format!("host: capture: {e}"));
@@ -285,15 +300,18 @@ pub fn run(start: PcStart, secure_desktop: bool, cmds: Receiver<Cmd>, out: Unbou
                     continue 'rebuild;
                 }
             }
-            for ptr in pointer.drain(..) {
+            for ptr in pointer.drain(..).filter(|_| !tv) {
                 if let Some(msg) = cursor.update(ptr) {
                     let _ = out.send(Out::Cursor(msg));
                 }
             }
             let now = micros(epoch);
             let hold = !pictured && opened.elapsed() < FIRST_PICTURE;
-            if !hold && pacer.should_encode(now, shared.outstanding.load(Ordering::Acquire)) && p.enc.ready() {
+            if !hold && room && pacer.should_encode(now, shared.outstanding.load(Ordering::Acquire)) && p.enc.ready() {
                 let key = pacer.encoded(now);
+                if let Some(with) = &mut p.pointer {
+                    with.draw(&p.dupl, p.output.rect);
+                }
                 if let Err(e) = p.conv.convert().and_then(|nv12| p.enc.encode(&nv12, now, key)) {
                     log(&format!("host: encode: {e}"));
                     fault = Some(Failure::new("no_encoder", format!("{} keeps failing: {e}", p.enc.name)));

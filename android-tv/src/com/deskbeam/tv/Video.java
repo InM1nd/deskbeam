@@ -20,7 +20,6 @@ import org.json.JSONObject;
  */
 final class Video {
     private static final String TAG = "DeskBeam";
-    private static final int ACK_FRAMES = 10;
     private static final long ACK_NS = 150_000_000L, KEYFRAME_RETRY_NS = 500_000_000L, STATS_NS = 5_000_000_000L;
 
     interface Sender {
@@ -35,6 +34,8 @@ final class Video {
 
     private final Surface surface;
     private final Sender sender;
+    /** A Mac wants to know what it can refer back to, a PC how much is on the way. */
+    private final int ackFrames;
     private final HandlerThread thread = new HandlerThread("decoder", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
     private final Handler handler;
     private final LinkedBlockingQueue<Integer> inputs = new LinkedBlockingQueue<>();
@@ -55,7 +56,8 @@ final class Video {
     private int count, late;
     private long bestTransit = Long.MAX_VALUE, statsSince = System.nanoTime(), bytes;
 
-    Video(Surface surface, Sender sender) {
+    Video(Surface surface, int ackFrames, Sender sender) {
+        this.ackFrames = ackFrames;
         this.surface = surface;
         this.sender = sender;
         thread.start();
@@ -193,7 +195,7 @@ final class Video {
                 if (now - done.received > 33_000_000) late++;
                 if (now - statsSince > STATS_NS) stats(now);
             }
-            if (++unacked >= ACK_FRAMES || now - lastAck > ACK_NS) {
+            if (++unacked >= ackFrames || now - lastAck > ACK_NS) {
                 unacked = 0;
                 lastAck = now;
                 sender.send(Json.of("type", "frame_ack", "seq", done.seq & 0xFFFFFFFFL));

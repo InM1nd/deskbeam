@@ -14,6 +14,10 @@
     <string name="ready_hint">Нажмите «Показать» в Cyclop на %s.</string>
     <string name="old_mac">Обновите Cyclop на Mac.</string>
     <string name="other_mac">Другой Mac</string>
+    <string name="add_pc">Подключить компьютер</string>
+    <string name="pc_title">Подключение компьютера с Windows</string>
+    <string name="pc_hint">На компьютере нажмите правой кнопкой на DeskBeam возле часов, выберите «Share screen to a TV…» и введите этот код.</string>
+    <string name="ready_pc">Нажмите Ctrl+Alt+T на %s, чтобы показать его экран здесь.</string>
     <string name="update">Обновить до %s</string>
     <string name="updating">Обновляю… %d%%</string>
     <string name="update_failed">Не удалось обновить. Ещё раз</string>

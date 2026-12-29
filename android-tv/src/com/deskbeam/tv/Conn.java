@@ -17,8 +17,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * One secure socket to the Mac (protocol §1): a WebSocket client, the clear-text opening, then sealed messages only.
- * One thread reads; any thread sends.
+ * One secure socket (protocol §1), opened to the Mac or accepted from a PC (§7): WebSocket, the clear-text opening,
+ * then sealed messages only. One thread reads; any thread sends.
  */
 final class Conn implements Closeable {
     static final int JSON = 0, MEDIA = 1;
@@ -45,7 +45,24 @@ final class Conn implements Closeable {
     /** The Mac at that address is not the one we are paired with. */
     static final class WrongMac extends IOException {}
 
-    private final Socket socket = new Socket();
+    /** What an accepted socket's opening needs to know. */
+    interface Gate {
+        /** This TV, as it introduces itself. */
+        JSONObject welcome() throws JSONException;
+
+        /** The key to try with this PC; {@link Rejected} when there is none. */
+        byte[] key(String clientId, boolean pairing) throws IOException, GeneralSecurityException;
+
+        /** That key was not the PC's. */
+        void wrongKey(boolean pairing);
+    }
+
+    private final Socket socket;
+    /** We accepted it: the peer's frames are masked, ours are not. */
+    private final boolean accepted;
+    /** Of an accepted socket: who claims to be there (true once a message has been read), and by which key. */
+    String clientId, deviceId;
+    boolean pairing;
     private DataInputStream in;
     private OutputStream out;
     private Noise.Direction sending, receiving;
@@ -57,9 +74,14 @@ final class Conn implements Closeable {
     byte[] data = new byte[64 * 1024];
     private byte[] wire = new byte[64 * 1024];
 
+    private Conn(Socket socket, boolean accepted) {
+        this.socket = socket;
+        this.accepted = accepted;
+    }
+
     /** Paired: {@code deviceId} and {@code psk}. Pairing: {@code code} alone. */
     static Conn open(String host, int port, String clientId, String deviceId, byte[] psk, String code) throws IOException {
-        Conn conn = new Conn();
+        Conn conn = new Conn(new Socket(), false);
         try {
             conn.opening(host, port, clientId, deviceId, psk, code);
             return conn;
@@ -68,6 +90,66 @@ final class Conn implements Closeable {
             throw new IOException(e);
         } catch (IOException e) {
             conn.close();
+            throw e;
+        }
+    }
+
+    /** The other side of {@link #open}, on a socket a PC opened. Closes it when anything is wrong. */
+    static Conn accept(Socket socket, Gate gate) throws IOException {
+        Conn conn = new Conn(socket, true);
+        try {
+            conn.answer(gate);
+            return conn;
+        } catch (GeneralSecurityException | JSONException | IllegalArgumentException e) {
+            conn.close();
+            throw new IOException(e);
+        } catch (IOException e) {
+            conn.close();
+            throw e;
+        }
+    }
+
+    private void answer(Gate gate) throws IOException, GeneralSecurityException, JSONException {
+        socket.setTcpNoDelay(true);
+        socket.setKeepAlive(true);
+        socket.setSoTimeout(OPENING_TIMEOUT_MS);
+        in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 256 * 1024));
+        out = socket.getOutputStream();
+        if (!line().startsWith("GET ")) throw new IOException("not a WebSocket");
+        String key = null;
+        String header;
+        for (int i = 0; !(header = line()).isEmpty(); i++) {
+            if (i > 64) throw new IOException("endless headers");
+            int colon = header.indexOf(':');
+            if (colon > 0 && header.substring(0, colon).trim().equalsIgnoreCase("Sec-WebSocket-Key")) key = header.substring(colon + 1).trim();
+        }
+        if (key == null) throw new IOException("not a WebSocket");
+        byte[] proof = java.security.MessageDigest.getInstance("SHA-1").digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+        out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+            + Base64.encodeToString(proof, Base64.NO_WRAP) + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+
+        if (openingText().optInt("v") != 3) throw new IOException("not protocol v3");
+        JSONObject welcome = gate.welcome();
+        deviceId = welcome.getString("deviceId");
+        sendText(welcome);
+        JSONObject first = openingText();
+        clientId = first.getString("clientId");
+        pairing = first.optBoolean("pairing");
+        byte[] message = Base64.decode(first.getString("msg"), Base64.DEFAULT);
+        try {
+            Noise noise = new Noise(Noise.prologue(deviceId, clientId, pairing), gate.key(clientId, pairing));
+            byte[] reply;
+            try {
+                reply = noise.respond(message);
+            } catch (GeneralSecurityException e) {
+                gate.wrongKey(pairing);
+                throw new Rejected("bad_key");
+            }
+            sendText(new JSONObject().put("type", "noise").put("msg", Base64.encodeToString(reply, Base64.NO_WRAP)));
+            sending = noise.sending;
+            receiving = noise.receiving;
+        } catch (Rejected e) {
+            sendText(new JSONObject().put("type", "noise_error").put("reason", e.reason));
             throw e;
         }
     }
@@ -185,12 +267,17 @@ final class Conn implements Closeable {
     private synchronized void frame(int opcode, byte[] payload, int len) throws IOException {
         ByteBuffer b = ByteBuffer.allocate(14 + len);
         b.put((byte) (0x80 | opcode));
-        if (len < 126) b.put((byte) (0x80 | len));
-        else if (len < 65536) b.put((byte) (0x80 | 126)).putShort((short) len);
-        else b.put((byte) (0x80 | 127)).putLong(len);
-        int mask = ThreadLocalRandom.current().nextInt();
-        b.putInt(mask);
-        for (int i = 0; i < len; i++) b.put((byte) (payload[i] ^ (mask >>> (24 - 8 * (i & 3)))));
+        int masked = accepted ? 0 : 0x80;
+        if (len < 126) b.put((byte) (masked | len));
+        else if (len < 65536) b.put((byte) (masked | 126)).putShort((short) len);
+        else b.put((byte) (masked | 127)).putLong(len);
+        if (accepted) {
+            b.put(payload, 0, len);
+        } else {
+            int mask = ThreadLocalRandom.current().nextInt();
+            b.putInt(mask);
+            for (int i = 0; i < len; i++) b.put((byte) (payload[i] ^ (mask >>> (24 - 8 * (i & 3)))));
+        }
         out.write(b.array(), 0, b.position());
     }
 
@@ -203,12 +290,14 @@ final class Conn implements Closeable {
             long len = second & 127;
             if (len == 126) len = in.readUnsignedShort();
             else if (len == 127) len = in.readLong();
-            if ((second & 128) != 0 || (first & 0x70) != 0) throw new IOException("bad WebSocket frame");
+            if ((second & 128) != 0 != accepted || (first & 0x70) != 0) throw new IOException("bad WebSocket frame");
+            int mask = accepted ? in.readInt() : 0;
             if (opcode >= 8) {
                 if (len > 125) throw new IOException("bad control frame");
                 byte[] control = new byte[(int) len];
                 in.readFully(control);
-                if (opcode == CLOSE) throw new EOFException("closed by the Mac");
+                unmask(control, 0, control.length, mask);
+                if (opcode == CLOSE) throw new EOFException("closed by the other side");
                 if (opcode == PING) frame(10, control, control.length);
                 continue;
             }
@@ -221,8 +310,14 @@ final class Conn implements Closeable {
                 wire = bigger;
             }
             in.readFully(wire, total, (int) len);
+            unmask(wire, total, (int) len, mask);
             total = need;
             if ((first & 128) != 0) return total;
         }
+    }
+
+    private static void unmask(byte[] data, int from, int len, int mask) {
+        if (mask == 0) return;
+        for (int i = 0; i < len; i++) data[from + i] ^= (byte) (mask >>> (24 - 8 * (i & 3)));
     }
 }

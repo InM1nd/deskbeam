@@ -20,8 +20,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** The whole app: a surface for the Mac's picture, and over it what to do when there is none. */
-public final class MainActivity extends Activity implements Link.Listener, Updater.Listener, SurfaceHolder.Callback {
+/** The whole app: a surface for the picture of a Mac or a PC, and over it what to do when there is none. */
+public final class MainActivity extends Activity implements Link.Listener, Pcs.Listener, Screen.Listener, Updater.Listener, SurfaceHolder.Callback {
     private static final int ACCENT = 0xFF2EDBB8, BACKGROUND = 0xFF0B1012, KEY = 0xFF1C2628, SECONDARY = 0xFF9FB0B3, FAILURE = 0xFFFF8C73;
     /** Protocol §2: no 0 O 1 I L U. */
     private static final String ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -30,15 +30,19 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
     private FrameLayout root;
     private SurfaceView surface;
     private LinearLayout panel, keys, actions;
-    private TextView title, hint, codeText, update, otherMac;
+    private TextView title, hint, codeText, update, otherMac, addPc;
     private final StringBuilder code = new StringBuilder();
     private AudioFocusRequest focus;
     private Radio radio;
     private Updater updater;
+    private final Screen screen = new Screen(this);
     private Link link;
+    private Pcs pcs;
     private boolean streaming;
     /** The user asked to enter a code while paired: what the link reports meanwhile waits in the two below. */
     private boolean choosing;
+    /** Likewise while the code for a PC is shown. */
+    private boolean showingCode;
     private Link.State last = Link.State.SEARCHING;
     private String lastMac;
 
@@ -62,17 +66,20 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
     @Override
     protected void onStart() {
         super.onStart();
-        link = new Link(this, this);
+        link = new Link(this, screen, this);
+        pcs = new Pcs(this, screen, this);
         int height = getIntent().getIntExtra("height", 0);
         if (height == 1080 || height == 1440 || height == 2160) link.setHeight(height);
-        if (surface.getHolder().getSurface().isValid()) link.setSurface(surface.getHolder().getSurface());
+        if (surface.getHolder().getSurface().isValid()) screen.setSurface(surface.getHolder().getSurface());
         link.start();
+        pcs.start();
     }
 
     @Override
     protected void onStop() {
         link.close();
-        choosing = false;
+        pcs.close();
+        choosing = showingCode = false;
         showPanel();
         super.onStop();
     }
@@ -100,7 +107,7 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        if (link != null) link.setSurface(holder.getSurface());
+        screen.setSurface(holder.getSurface());
     }
 
     @Override
@@ -108,9 +115,13 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        if (link == null) return;
-        link.setSurface(null);
-        link.endShare();
+        screen.setSurface(null);
+        endShare();
+    }
+
+    /** The sender stops too. Off the main thread: a goodbye is network traffic. */
+    private void endShare() {
+        new Thread(() -> screen.end(null, true), "goodbye").start();
     }
 
     // The link, from its threads. A closed one still says goodbye: only the current one is heard.
@@ -123,12 +134,21 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
     }
 
     @Override
+    public void paired(String pc) {
+        runOnUiThread(() -> {
+            showingCode = false;
+            show(last, lastMac);
+        });
+    }
+
+    @Override
     public void picture(int width, int height) {
         runOnUiThread(() -> {
             // The whole picture, never stretched; the rest stays black.
             float scale = Math.min(root.getWidth() / (float) width, root.getHeight() / (float) height);
             surface.setLayoutParams(new FrameLayout.LayoutParams(Math.round(width * scale), Math.round(height * scale), Gravity.CENTER));
             streaming = true;
+            showingCode = false;
             panel.setVisibility(View.GONE);
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             getSystemService(AudioManager.class).requestAudioFocus(focus);
@@ -154,17 +174,20 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
     private void show(Link.State state, String mac) {
         last = state;
         lastMac = mac;
-        if (choosing) return;
+        if (choosing || showingCode) return;
+        String pc = pcs == null ? null : pcs.known();
         boolean entry = false, failed = false;
         switch (state) {
             case SEARCHING:
-                text(getString(R.string.searching), getString(R.string.searching_hint));
+                if (pc != null) text(getString(R.string.ready), getString(R.string.ready_pc, pc));
+                else text(getString(R.string.searching), getString(R.string.searching_hint));
                 break;
             case CONNECTING:
-                text(getString(R.string.connecting, mac), "");
+                if (pc != null) text(getString(R.string.ready), getString(R.string.ready_pc, pc));
+                else text(getString(R.string.connecting, mac), "");
                 break;
             case READY:
-                text(getString(R.string.ready), getString(R.string.ready_hint, mac));
+                text(getString(R.string.ready), getString(R.string.ready_hint, mac) + (pc == null ? "" : "\n" + getString(R.string.ready_pc, pc)));
                 break;
             case PAIRING:
                 text(getString(R.string.pairing), "");
@@ -180,8 +203,8 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
                     : state == Link.State.FORGOTTEN ? R.string.forgotten : R.string.pair_hint));
         }
         hint.setTextColor(failed ? FAILURE : SECONDARY);
-        actions.setVisibility(entry ? View.GONE : View.VISIBLE);
-        otherMac.setVisibility(mac != null ? View.VISIBLE : View.GONE);
+        actions.setVisibility(View.VISIBLE);
+        otherMac.setVisibility(!entry && mac != null ? View.VISIBLE : View.GONE);
         boolean appears = entry && keys.getVisibility() != View.VISIBLE;
         keys.setVisibility(entry ? View.VISIBLE : View.GONE);
         codeText.setVisibility(entry ? View.VISIBLE : View.GONE);
@@ -232,7 +255,8 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
         update.setVisibility(View.GONE);
         otherMac = key(getString(R.string.other_mac), -2, v -> chooseMac());
         otherMac.setVisibility(View.GONE);
-        for (TextView button : new TextView[] {update, otherMac}) {
+        addPc = key(getString(R.string.add_pc), -2, v -> showPcCode());
+        for (TextView button : new TextView[] {update, otherMac, addPc}) {
             button.setTextSize(16);
             button.setPadding(dp(20), 0, dp(20), 0);
             actions.addView(button);
@@ -294,6 +318,19 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
         choosing = true;
     }
 
+    /** The other way round than with the Mac: the TV shows the code, a keyboard is at the PC. */
+    private void showPcCode() {
+        choosing = false;
+        showingCode = true;
+        String pcCode = pcs.newCode();
+        text(getString(R.string.pc_title), getString(R.string.pc_hint));
+        hint.setTextColor(SECONDARY);
+        codeText.setText(pcCode.substring(0, 4) + "-" + pcCode.substring(4, 8) + "-" + pcCode.substring(8));
+        codeText.setVisibility(View.VISIBLE);
+        keys.setVisibility(View.GONE);
+        actions.setVisibility(View.GONE);
+    }
+
     private void type(char letter) {
         if (code.length() >= CODE_LENGTH) return;
         code.append(letter);
@@ -324,7 +361,13 @@ public final class MainActivity extends Activity implements Link.Listener, Updat
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && streaming) {
-                link.endShare();
+                endShare();
+                return true;
+            }
+            if (showingCode && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                showingCode = false;
+                pcs.dropCode();
+                show(last, lastMac);
                 return true;
             }
             if (choosing && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {

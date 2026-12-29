@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
+use crate::tv;
 use crate::ui::WM_TRAY;
 
 pub const CMD_PAIR: u32 = 101;
@@ -21,6 +22,9 @@ pub const CMD_FILL: u32 = 103;
 pub const CMD_UPDATES: u32 = 104;
 pub const CMD_QUIT: u32 = 105;
 pub const CMD_STOP_HOST: u32 = 106;
+pub const CMD_TV: u32 = 107;
+pub const CMD_TV_PAIR: u32 = 108;
+pub const CMD_TV_SOUND: u32 = 109;
 
 fn copy_wide(dst: &mut [u16], text: &str) {
     let w: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
@@ -141,13 +145,30 @@ impl Drop for Tray {
 }
 
 /// Shows the context menu at the cursor and returns the chosen command (0 = dismissed). Modal: call it
-/// outside every state borrow. `hosting`: a Mac controls this PC, offer to stop that first.
-pub fn show_menu(hwnd: HWND, status: &str, fill: bool, hosting: bool) -> u32 {
+/// outside every state borrow. `hosting`: a Mac controls this PC, offer to stop that first. `tv`: the state and whether
+/// the sound goes along, once a TV is paired.
+pub fn show_menu(hwnd: HWND, status: &str, fill: bool, hosting: bool, tv: Option<(&tv::State, bool)>) -> u32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, &HSTRING::from(status));
         if hosting {
             let _ = AppendMenuW(menu, MF_STRING, CMD_STOP_HOST as usize, &HSTRING::from("Stop remote session"));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let item = |id: u32, checked: bool, text: &str| {
+            let _ = AppendMenuW(menu, if checked { MF_STRING | MF_CHECKED } else { MF_STRING }, id as usize, &HSTRING::from(text));
+        };
+        match tv {
+            None => item(CMD_TV_PAIR, false, "Share screen to a TV…"),
+            Some((state, sound)) => {
+                item(CMD_TV, false, &match state {
+                    tv::State::Off => "Share screen to TV\tCtrl+Alt+T".to_string(),
+                    tv::State::Waiting(name) => format!("Cancel: waiting for {name}…\tCtrl+Alt+T"),
+                    tv::State::Sharing(name) => format!("Stop sharing to {name}\tCtrl+Alt+T"),
+                });
+                item(CMD_TV_SOUND, sound, "Sound on the TV");
+                item(CMD_TV_PAIR, false, "Pair another TV…");
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_PAIR as usize, &HSTRING::from("Pair with Mac…"));

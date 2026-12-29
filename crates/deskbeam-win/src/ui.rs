@@ -90,6 +90,13 @@ pub enum UiEvent {
     ViewerPrefs { fill: bool, muted: bool },
     /// Clipboard text the Mac sent (Protocol §2.8).
     ClipboardFromMac(String),
+    /// Sharing to a TV started, stopped or waits (Protocol §7).
+    Tv(crate::tv::State),
+    TvFailed(String),
+    TvsDiscovered(Vec<Endpoint>),
+    OpenTvPairDialog,
+    /// Ctrl+Alt+T.
+    TvHotKey,
 }
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);

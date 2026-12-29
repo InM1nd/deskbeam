@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use deskbeam_core::endpoint::Endpoint;
 use deskbeam_core::icon::TrayState;
+use deskbeam_core::protocol::{SERVICE_TYPE, TV_SERVICE_TYPE};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -20,15 +22,18 @@ use crate::storage::{self, Store};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Status, UiEvent, WM_APP_EVENT, WM_TRAY};
 use crate::updater::{self, UpdateInfo};
-use crate::{clipboard, dialogs, display, video, viewer};
+use crate::{clipboard, dialogs, display, tv, video, viewer};
 
 const CLASS: PCWSTR = w!("DeskBeamApp");
 const UPDATE_TIMER: usize = 1;
+/// Ctrl+Alt+T: a game in full screen leaves no way to the tray.
+const TV_HOTKEY: i32 = 1;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum BalloonAction {
     OpenPair,
+    OpenTvPair,
     InstallUpdate(UpdateInfo),
 }
 
@@ -36,6 +41,9 @@ struct App {
     store: Arc<Store>,
     disc: Arc<Discovery>,
     net: UnboundedSender<NetCmd>,
+    tvs: Arc<Discovery>,
+    tv: UnboundedSender<tv::Cmd>,
+    tv_state: tv::State,
     rt: tokio::runtime::Runtime,
     tray: Tray,
     status: Status,
@@ -95,8 +103,15 @@ pub fn run() {
             return;
         }
     };
-    let disc = Discovery::start();
+    let disc = Discovery::start(SERVICE_TYPE, UiEvent::Discovered);
+    let tvs = Discovery::start(TV_SERVICE_TYPE, UiEvent::TvsDiscovered);
     let net = network::start(&rt, store.clone(), disc.clone(), codecs);
+    let tv = tv::start(&rt, store.clone(), tvs.clone());
+    unsafe {
+        if let Err(e) = RegisterHotKey(hwnd, TV_HOTKEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'T' as u32) {
+            storage::log(&format!("app: Ctrl+Alt+T is taken: {e}"));
+        }
+    }
     let tray = Tray::new(hwnd);
 
     let cfg = store.get();
@@ -113,6 +128,9 @@ pub fn run() {
             store,
             disc,
             net,
+            tvs,
+            tv,
+            tv_state: tv::State::Off,
             rt,
             tray,
             status: Status::Searching,
@@ -140,6 +158,13 @@ pub fn run() {
         viewer::close(false);
         with(|a| {
             let _ = a.net.send(NetCmd::ViewerClosed);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    // Likewise the TV.
+    if with(|a| matches!(a.tv_state, tv::State::Sharing(_))).unwrap_or(false) {
+        with(|a| {
+            let _ = a.tv.send(tv::Cmd::Toggle);
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
@@ -205,7 +230,25 @@ impl App {
     }
 
     fn open_pair(&self) {
-        dialogs::open_pair(self.net.clone(), self.disc.discovered(), self.pending_pair.clone());
+        let net = self.net.clone();
+        let pair = move |host, port, code| drop(net.send(NetCmd::Pair { host, port, code }));
+        dialogs::open_pair(&dialogs::MAC, Box::new(pair), self.disc.discovered(), self.pending_pair.clone());
+    }
+
+    fn open_tv_pair(&self) {
+        let tv = self.tv.clone();
+        let pair = move |host, port, code| drop(tv.send(tv::Cmd::Pair { host, port, code }));
+        dialogs::open_pair(&dialogs::TV, Box::new(pair), self.tvs.discovered(), None);
+    }
+
+    /// The tray shows the TV while there is something to say about it, the Mac otherwise.
+    fn show_status(&mut self) {
+        let (state, text) = match &self.tv_state {
+            tv::State::Off => (tray_state(self.status), self.status_text.clone()),
+            tv::State::Waiting(name) => (tray_state(self.status), format!("Open DeskBeam on {name}")),
+            tv::State::Sharing(name) => (TrayState::Streaming, format!("Sharing the screen to {name}")),
+        };
+        self.tray.update(state, &text);
     }
 
     fn check_updates(&mut self, interactive: bool) {
@@ -223,9 +266,9 @@ impl App {
         match ev {
             UiEvent::Status(status, text) => {
                 self.status = status;
-                self.tray.update(tray_state(status), &text);
                 dialogs::settings_status(status, &text);
                 self.status_text = text;
+                self.show_status();
             }
             UiEvent::PairingRequired { name, endpoint, notify } => {
                 dialogs::pair_pending(&endpoint);
@@ -240,7 +283,27 @@ impl App {
                 }
                 dialogs::pair_result(ok, &message);
             }
-            UiEvent::Discovered(list) => dialogs::pair_update_list(list),
+            UiEvent::Discovered(list) => dialogs::pair_update_list(&dialogs::MAC, list),
+            UiEvent::TvsDiscovered(list) => dialogs::pair_update_list(&dialogs::TV, list),
+            UiEvent::Tv(state) => {
+                // Nothing on this screen would tell that the TV has to be opened first.
+                if let (tv::State::Off, tv::State::Waiting(name)) = (&self.tv_state, &state) {
+                    if !self.tvs.discovered().iter().any(|e| e.name.as_ref() == Some(name)) {
+                        self.balloon(&format!("Waiting for {name}"), "Open DeskBeam on the TV: sharing starts by itself.", None);
+                    }
+                }
+                self.tv_state = state;
+                self.show_status();
+            }
+            UiEvent::TvFailed(message) => self.balloon("Not sharing to the TV", &message, None),
+            UiEvent::OpenTvPairDialog => {
+                self.open_tv_pair();
+                // Over a game the dialog may stay behind.
+                self.balloon("Pair with your TV", "On the TV open DeskBeam and choose Connect a PC, then enter its code here.", Some(BalloonAction::OpenTvPair));
+            }
+            UiEvent::TvHotKey => {
+                let _ = self.tv.send(tv::Cmd::Toggle);
+            }
             UiEvent::StreamStarted(info) => {
                 let cfg = self.store.get();
                 let monitor = display::preferred(cfg.preferred_monitor.as_deref());
@@ -266,6 +329,15 @@ impl App {
                 tray::CMD_STOP_HOST => {
                     let _ = self.net.send(NetCmd::StopHost);
                 }
+                tray::CMD_TV => {
+                    let _ = self.tv.send(tv::Cmd::Toggle);
+                }
+                tray::CMD_TV_PAIR => self.open_tv_pair(),
+                tray::CMD_TV_SOUND => {
+                    let on = !self.store.get().tv_sound;
+                    self.store.update(|c| c.tv_sound = on);
+                    let _ = self.tv.send(tv::Cmd::Sound(on));
+                }
                 _ => {}
             },
             UiEvent::TrayDoubleClick => {
@@ -279,6 +351,7 @@ impl App {
             }
             UiEvent::BalloonClicked => match self.balloon_action.take() {
                 Some(BalloonAction::OpenPair) => self.open_pair(),
+                Some(BalloonAction::OpenTvPair) => self.open_tv_pair(),
                 Some(BalloonAction::InstallUpdate(info)) => prompt_install(info),
                 None => {}
             },
@@ -334,7 +407,7 @@ impl App {
             }
             UiEvent::UpdateDownloaded(result) => {
                 self.update_busy = false;
-                self.tray.update(tray_state(self.status), &self.status_text.clone());
+                self.show_status();
                 match result.and_then(|path| updater::launch_swap(&path)) {
                     Ok(()) => quit(),
                     Err(e) => ui::defer(move || {
@@ -379,8 +452,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TRAY => {
             match lparam.0 as u32 {
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    if let Some((status, fill, hosting)) = with(|a| (a.status_text.clone(), a.store.get().fill_mode, a.status == Status::Hosting)) {
-                        let cmd = tray::show_menu(hwnd, &status, fill, hosting);
+                    let state = with(|a| {
+                        let cfg = a.store.get();
+                        let tv = (!cfg.paired_tvs.is_empty()).then(|| (a.tv_state.clone(), cfg.tv_sound));
+                        (a.status_text.clone(), cfg.fill_mode, a.status == Status::Hosting, tv)
+                    });
+                    if let Some((status, fill, hosting, tv)) = state {
+                        let cmd = tray::show_menu(hwnd, &status, fill, hosting, tv.as_ref().map(|(s, on)| (s, *on)));
                         if cmd != 0 {
                             ui::post(UiEvent::Menu(cmd));
                         }
@@ -390,6 +468,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 NIN_BALLOONUSERCLICK => ui::post(UiEvent::BalloonClicked),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY if wparam.0 as i32 == TV_HOTKEY => {
+            ui::post(UiEvent::TvHotKey);
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {

@@ -11,6 +11,7 @@
 - **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
 - **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
 - **Open PC** — the Mac can open this PC: hardware HEVC / H.264 encoding on the GPU that owns the monitor (Desktop Duplication → GPU colour conversion → Media Foundation hardware encoder, no pixel on the CPU), PC sound, and the Mac's mouse and keyboard by scan code. Only paired Macs, only while **Allow paired Macs to open this PC** is on.
+- **PC on a TV** — one hotkey (`Ctrl+Alt+T`) shows this PC's main monitor on a TV that runs the DeskBeam app, tuned for games: no Mac needed.
 - **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
 
 ---
@@ -49,6 +50,7 @@ Start sharing with 1 click from the **display icon in Cyclop's notch header** or
 | `Ctrl+Alt+C` | Toggle remote mouse & keyboard Control (when enabled on Mac) |
 | `Ctrl+Alt+F` | Toggle **Fit** (whole Mac screen) ↔ **Fill** (edge-to-edge crop) |
 | `Ctrl+Alt+M` | Mute / unmute Mac audio on Windows |
+| `Ctrl+Alt+T` | Start / stop showing this PC's main monitor on the paired TV (works anywhere, not only in the viewer) |
 | `Ctrl+Alt+H` | Show / hide the floating HUD bar |
 | `Ctrl+Alt+Q` | Close viewer (always works, even when Control is ON) |
 | `Esc` | Control OFF: close viewer. Control ON: forwarded to Mac |
@@ -88,7 +90,7 @@ It lists adapters and monitors, captures each monitor (in GPU memory only), enco
 
 ## DeskBeam on a TV (Android TV / Google TV)
 
-`DeskBeam-tv.apk` turns a TV with Android 13 or newer into a screen for the Mac: Mirror, or Extend with the TV as a second monitor, with the Mac's sound. It speaks the same encrypted protocol straight to the TV's hardware decoder — no Cast, no buffer. Needs a Cyclop that knows about TVs (0.21 or newer).
+`DeskBeam-tv.apk` turns a TV with Android 13 or newer into a screen for the Mac (for a PC see the next section): Mirror, or Extend with the TV as a second monitor, with the Mac's sound. It speaks the same encrypted protocol straight to the TV's hardware decoder — no Cast, no buffer. Needs a Cyclop that knows about TVs (0.21 or newer).
 
 1. On the TV, turn on developer options and network (USB) debugging, then from a computer: `adb connect <tv-ip>:5555` and `adb install -r DeskBeam-tv.apk`. Turn debugging off again afterwards.
 2. Open **DeskBeam** on the TV and allow it to find nearby devices.
@@ -107,9 +109,25 @@ Updates: when a newer release is out, the app shows **Update to …**. The first
 
 ---
 
+## PC on a TV (games)
+
+Shows this PC's main monitor on a TV with the DeskBeam app, picture and sound. It works without a Mac.
+
+1. Once: on the TV open DeskBeam and choose **Connect a PC**. On the PC right-click the tray icon, choose **Share screen to a TV…** and enter the code from the TV.
+2. From then on: open DeskBeam on the TV and press **`Ctrl+Alt+T`** on the PC, also from inside a game. The same keys, the tray menu or **Back** on the TV stop it. If the TV app is not open yet, the PC waits for it for two minutes.
+
+- **Always the main monitor**, whatever is in front, so a second monitor with your messages never ends up on the TV.
+- **60 frames a second, at most 1440p.** Mouse, wheel and gamepad stay on the PC; nothing is controlled from the TV.
+- **Sound on the TV** in the tray menu can be switched off, also during a share.
+- A share and Open PC exclude each other.
+
+**For the lowest delay:** turn on the TV's **Game** picture mode (DeskBeam cannot do it for you), connect the PC by cable and the TV over 5 GHz Wi-Fi or by cable, and let the game run in borderless or full-screen mode on the main monitor. With a Bluetooth speaker on the TV, leave the sound on the PC.
+
+---
+
 ## Network & Firewall Note
 
-All connections are initiated **from Windows → Mac**, Open PC included (no inbound Windows Firewall rules required).
+All connections are initiated **from Windows**, to the Mac or to the TV, Open PC included (no inbound Windows Firewall rules required).
 If automatic Bonjour discovery is blocked by Windows:
 1. Open **Settings → Network & Internet → Wi-Fi / Ethernet → Network profile type → Private**.
 2. Or enter your Mac's `IP:port` (shown in Cyclop) or Tailscale address in **Manual Mac address**.

@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use deskbeam_core::audio_ring::JitterBuffer;
 use deskbeam_core::endpoint::{self, format_host, Endpoint, Source};
 use deskbeam_core::frames::{self, AudioFrame, Frame, FORMAT_I16LE};
 use deskbeam_core::pc::PcStart;
-use deskbeam_core::protocol::{self, Codec, CursorMsg, HostInfo, Inbound, SERVICE_TYPE};
+use deskbeam_core::protocol::{self, Codec, CursorMsg, HostInfo, Inbound};
 use deskbeam_core::secure::{self, Message as Plain, Welcome};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::net::TcpStream;
@@ -41,11 +42,11 @@ const PAIR_DEADLINE: Duration = Duration::from_secs(5 + 10 + 20);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const AUDIO_BACKOFF: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
 
-fn client_name() -> String {
+pub fn client_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".to_string())
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -93,15 +94,17 @@ async fn fastest_host(target: &Endpoint) -> String {
 pub struct Discovery {
     found: Mutex<HashMap<String, Endpoint>>,
     pub changed: Notify,
+    /// What the UI is told after every change.
+    event: fn(Vec<Endpoint>) -> UiEvent,
     _daemon: Option<ServiceDaemon>,
 }
 
 impl Discovery {
-    /// Starts browsing `_deskbeam._tcp.local.` (mDNS can be blocked on some networks: manual/last endpoints still work).
-    pub fn start() -> Arc<Discovery> {
+    /// Starts browsing `service`: the Macs' or the TVs' (mDNS can be blocked on some networks: manual/last endpoints still work).
+    pub fn start(service: &str, event: fn(Vec<Endpoint>) -> UiEvent) -> Arc<Discovery> {
         let daemon = ServiceDaemon::new().ok();
-        let events = daemon.as_ref().and_then(|d| d.browse(SERVICE_TYPE).ok());
-        let disc = Arc::new(Discovery { found: Mutex::new(HashMap::new()), changed: Notify::new(), _daemon: daemon });
+        let events = daemon.as_ref().and_then(|d| d.browse(service).ok());
+        let disc = Arc::new(Discovery { found: Mutex::new(HashMap::new()), changed: Notify::new(), event, _daemon: daemon });
         if let Some(rx) = events {
             let d = disc.clone();
             std::thread::spawn(move || {
@@ -142,7 +145,7 @@ impl Discovery {
             _ => return,
         }
         self.changed.notify_one();
-        ui::post(UiEvent::Discovered(self.discovered()));
+        ui::post((self.event)(self.discovered()));
     }
 
     pub fn discovered(&self) -> Vec<Endpoint> {
@@ -708,8 +711,10 @@ impl Control {
                     host: s.host.clone(),
                     port: s.target.port,
                     auth: MediaAuth { client_id: self.store.get().client_id, device_id: s.device_id.clone(), psk },
+                    audio: Arc::new(AtomicBool::new(start.audio)),
                     start,
                     secure_desktop: false,
+                    tv: false,
                 };
                 let (stop, stop_rx) = oneshot::channel();
                 let done = tokio::spawn(host::run(params, stop_rx));

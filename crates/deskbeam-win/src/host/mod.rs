@@ -1,9 +1,11 @@
-//! Open PC host (Protocol §6): this PC's screen, sound and input for a Mac, for one session.
+//! Open PC host (Protocol §6): this PC's screen, sound and input for a Mac, for one session; or its screen and sound
+//! for a TV (§7).
 //!
 //! Self-contained on purpose: [`run`] takes everything it needs in [`Params`] (address, keys, session token,
 //! `pc_start` options) and owns `pc_video` + `pc_audio`, capture, encoding, cursor and input until the session
 //! ends. It never looks at tray or settings state, so the same code can run in a separate process.
 
+mod boost;
 pub mod capture;
 pub mod encode;
 pub mod input;
@@ -11,7 +13,7 @@ pub mod loopback;
 pub mod selftest;
 mod stream;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -36,7 +38,28 @@ pub struct Params {
     pub start: PcStart,
     /// `pc_config.secureDesktop`: whether this process can show the secure desktop.
     pub secure_desktop: bool,
+    /// Whether sound is sent; may change at any time.
+    pub audio: Arc<AtomicBool>,
+    /// A TV (§7) only watches: the pointer is in the picture, and nothing it sends reaches the keyboard or mouse.
+    pub tv: bool,
 }
+
+/// One session at a time: Windows duplicates an output only once per process.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        (!BUSY.swap(true, Ordering::AcqRel)).then_some(Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+static BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Joins a session thread off the async runtime.
 async fn join(handle: Option<std::thread::JoinHandle<()>>) {
@@ -48,18 +71,26 @@ async fn join(handle: Option<std::thread::JoinHandle<()>>) {
 /// One session: Ok when it ended normally (the Mac closed `pc_video`, or `stop` fired / was dropped), Err with
 /// the `pc_error` to send otherwise. Every key and button is released before this returns.
 pub async fn run(p: Params, stop: oneshot::Receiver<()>) -> Result<(), Failure> {
+    let Some(_slot) = Slot::take() else {
+        return Err(if p.tv {
+            Failure::new("disabled", "A Mac has this PC open. End that session first.")
+        } else {
+            Failure::new("internal", "This PC's screen is on a TV right now. Stop sharing it first.")
+        });
+    };
+    let _boost = boost::Boost::new();
     let epoch = Instant::now();
     let shared = Arc::new(Shared { outstanding: AtomicU32::new(0), monitor: Arc::new(Mutex::new(Rect::default())) });
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let video = {
-        let (start, secure, shared) = (p.start.clone(), p.secure_desktop, shared.clone());
+        let (start, secure, tv, shared) = (p.start.clone(), p.secure_desktop, p.tv, shared.clone());
         std::thread::Builder::new()
             .name("deskbeam-capture".into())
             .spawn(move || unsafe {
                 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                stream::run(start, secure, cmd_rx, out_tx, shared, epoch);
+                stream::run(start, secure, tv, cmd_rx, out_tx, shared, epoch);
                 CoUninitialize();
             })
             .map_err(|e| Failure::new("internal", format!("Starting capture failed: {e}")))?
@@ -129,7 +160,7 @@ async fn session(
             }
         }
     });
-    let loopback = loopback::Loopback::spawn(p.start.audio, epoch, move |f| {
+    let loopback = loopback::Loopback::spawn(p.audio.clone(), epoch, move |f| {
         let _ = audio_tx.try_send(f); // a stalled socket drops sound rather than queueing it
     });
     let (in_tx, in_rx) = std::sync::mpsc::channel();
@@ -147,6 +178,8 @@ async fn session(
                 Some(Ok(Plain::Json(text))) => {
                     let Some(msg) = Inbound::parse(&text) else { continue };
                     match msg.kind.as_str() {
+                        "input" | "release_all" | "pc_options" if p.tv => {}
+                        "frame_ack" => if let Some(seq) = msg.seq { let _ = cmd_tx.send(Cmd::Ack(seq)); },
                         "input" => match Input::parse(&text) {
                             Some(i) => { let _ = in_tx.send(input::Cmd::Input(i)); }
                             None => log("host: dropped a malformed input message"),
@@ -154,7 +187,7 @@ async fn session(
                         "request_keyframe" => { let _ = cmd_tx.send(Cmd::Keyframe); }
                         "pc_options" => {
                             if let Some(id) = msg.monitor { let _ = cmd_tx.send(Cmd::Monitor(id)); }
-                            if let Some(on) = msg.audio { loopback.set_on(on); }
+                            if let Some(on) = msg.audio { p.audio.store(on, Ordering::Relaxed); }
                         }
                         "release_all" => { let _ = in_tx.send(input::Cmd::ReleaseAll); }
                         _ => {}

@@ -77,17 +77,16 @@ pub fn mix_format() -> Result<MixFormat> {
 }
 
 pub struct Loopback {
-    on: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Loopback {
     /// `sink` gets complete §3 audio frames (header + PCM); `epoch` is the session's timestamp origin.
-    pub fn spawn(on: bool, epoch: Instant, sink: impl Fn(Vec<u8>) + Send + 'static) -> Loopback {
-        let on = Arc::new(AtomicBool::new(on));
+    /// `on`: may change at any time.
+    pub fn spawn(on: Arc<AtomicBool>, epoch: Instant, sink: impl Fn(Vec<u8>) + Send + 'static) -> Loopback {
         let stop = Arc::new(AtomicBool::new(false));
-        let (o, s) = (on.clone(), stop.clone());
+        let (o, s) = (on, stop.clone());
         let thread = std::thread::Builder::new()
             .name("deskbeam-loopback".into())
             .spawn(move || unsafe {
@@ -105,11 +104,7 @@ impl Loopback {
                 CoUninitialize();
             })
             .ok();
-        Loopback { on, stop, thread }
-    }
-
-    pub fn set_on(&self, on: bool) {
-        self.on.store(on, Ordering::Relaxed);
+        Loopback { stop, thread }
     }
 }
 

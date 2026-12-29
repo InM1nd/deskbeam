@@ -18,8 +18,8 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Protocol v3 §1.2–1.3: {@code Noise_NNpsk0_25519_ChaChaPoly_SHA256}, initiator side, on the platform's own
- * primitives. {@link #main} checks it against the vectors in PROTOCOL.md; build.sh runs that on every build.
+ * Protocol v3 §1.2–1.3: {@code Noise_NNpsk0_25519_ChaChaPoly_SHA256} on the platform's own primitives: initiator
+ * towards the Mac, responder towards a PC (§7). {@link #main} checks it against the vectors in PROTOCOL.md; build.sh runs that on every build.
  */
 final class Noise {
     static final int TAG = 16;
@@ -138,9 +138,43 @@ final class Noise {
 
     /** Message 2 in; {@link #sending} and {@link #receiving} are ready afterwards. */
     void finish(byte[] reply) throws GeneralSecurityException {
-        if (reply.length != 32 + TAG) throw new GeneralSecurityException("malformed handshake");
-        byte[] peer = Arrays.copyOf(reply, 32), tag = Arrays.copyOfRange(reply, 32, reply.length);
+        byte[] peer = readEphemeral(reply);
+        mixSecret(peer);
+        readTag(reply);
+        byte[][] keys = hkdf(ck, new byte[0], 2);
+        sending = new Direction(keys[0]);
+        receiving = new Direction(keys[1]);
+    }
+
+    /** The other side: message 1 in, message 2 out. Throws when the peer has another key. */
+    byte[] respond(byte[] message) throws GeneralSecurityException {
+        byte[] peer = readEphemeral(message);
+        readTag(message);
+        mixEphemeral(ephemeralPublic);
+        mixSecret(peer);
+        byte[] tag = new byte[TAG];
+        cipher.encrypt(new byte[0], 0, 0, tag, 0, h);
+        mixHash(tag);
+        byte[][] keys = hkdf(ck, new byte[0], 2);
+        receiving = new Direction(keys[0]);
+        sending = new Direction(keys[1]);
+        return concat(ephemeralPublic, tag);
+    }
+
+    private byte[] readEphemeral(byte[] message) throws GeneralSecurityException {
+        if (message.length != 32 + TAG) throw new GeneralSecurityException("malformed handshake");
+        byte[] peer = Arrays.copyOf(message, 32);
         mixEphemeral(peer);
+        return peer;
+    }
+
+    private void readTag(byte[] message) throws GeneralSecurityException {
+        byte[] tag = Arrays.copyOfRange(message, 32, message.length);
+        cipher.decrypt(tag, 0, TAG, new byte[TAG], 0, h);
+        mixHash(tag);
+    }
+
+    private void mixSecret(byte[] peer) throws GeneralSecurityException {
         KeyAgreement agreement = KeyAgreement.getInstance("XDH");
         agreement.init(ephemeral);
         agreement.doPhase(KeyFactory.getInstance("XDH").generatePublic(new X509EncodedKeySpec(concat(X509, peer))), true);
@@ -149,11 +183,6 @@ final class Noise {
         for (byte b : secret) any |= b;
         if (any == 0) throw new GeneralSecurityException("low-order key");
         mixKey(secret);
-        cipher.decrypt(tag, 0, TAG, new byte[TAG], 0, h);
-        mixHash(tag);
-        byte[][] keys = hkdf(ck, new byte[0], 2);
-        sending = new Direction(keys[0]);
-        receiving = new Direction(keys[1]);
     }
 
     private void mixHash(byte[] data) throws GeneralSecurityException {
@@ -225,6 +254,20 @@ final class Noise {
             "471127a18eead68652092e30c276cd164106af634f8e9c41e2cd748b3f48a02d0973ab82"}) {
             int len = open(n.receiving, hex(wire), wire.length() / 2, out);
             if (!Arrays.equals(Arrays.copyOfRange(out, HEADER, len), ping)) throw new AssertionError("receive");
+        }
+        // The other side of the same conversation.
+        Arrays.fill(secret, (byte) 0x22);
+        PrivateKey theirs = KeyFactory.getInstance("XDH").generatePrivate(new PKCS8EncodedKeySpec(concat(PKCS8, secret)));
+        String msg2 = "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f207a69bb22fb0fa939ed1d5a88251d1dff";
+        Noise r = new Noise(prologue, psk, theirs, Arrays.copyOf(hex(msg2), 32));
+        check("msg2", r.respond(hex(msg1)), msg2);
+        check("responder hash", r.h, "535530bb03736507e468831115d58afcbab94f9f43ebcbc6b242beb016cf14ca");
+        check("respond 0", seal(r.sending, 0, ping), "d94a3bf4886ea966885372e550e4ba45157b6c3f4fe148f10c641a521a9c152ed4cdd441");
+        open(r.receiving, hex("082d88d4422c972b41e7ffa77a56d77d7f890c1ebfc234771b03855f71206e60ee72113b"), 36, out);
+        try {
+            new Noise(prologue, new byte[32], theirs, Arrays.copyOf(hex(msg2), 32)).respond(hex(msg1));
+            throw new AssertionError("a wrong key was accepted");
+        } catch (GeneralSecurityException expected) {
         }
         check("pairing psk", pairingPsk("K7QM2XWPD4NR"), "54b8858a6d5781aa99adaf4b156d3bc5e6ced76ba960074591231a0515181179");
         // A fresh key has to have the encoding raw() expects.

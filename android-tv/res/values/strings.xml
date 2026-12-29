@@ -14,6 +14,10 @@
     <string name="ready_hint">Press Share in Cyclop on %s.</string>
     <string name="old_mac">Update Cyclop on your Mac.</string>
     <string name="other_mac">Another Mac</string>
+    <string name="add_pc">Connect a PC</string>
+    <string name="pc_title">Connect a Windows PC</string>
+    <string name="pc_hint">On the PC, right-click DeskBeam next to the clock, choose “Share screen to a TV…” and enter this code.</string>
+    <string name="ready_pc">On %s press Ctrl+Alt+T to show its screen here.</string>
     <string name="update">Update to %s</string>
     <string name="updating">Updating… %d%%</string>
     <string name="update_failed">Update failed. Try again</string>

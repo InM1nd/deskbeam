@@ -66,6 +66,12 @@ pub struct Config {
     pub sync_clipboard: bool,
     /// Open PC (Protocol §6): a paired Mac may show and control this PC.
     pub allow_open_pc: bool,
+    /// TVs this PC's screen is shared to (Protocol §7), the last used one last. Apart from the Macs: nothing may
+    /// dial a TV as if it were one.
+    #[serde(rename = "pairedTvs")]
+    pub paired_tvs: Vec<PairedMac>,
+    /// The PC's sound goes to the TV with the picture.
+    pub tv_sound: bool,
 }
 
 impl Default for Config {
@@ -82,6 +88,8 @@ impl Default for Config {
             muted: false,
             sync_clipboard: true,
             allow_open_pc: true,
+            paired_tvs: Vec::new(),
+            tv_sound: true,
         }
     }
 }
@@ -98,6 +106,7 @@ impl Config {
             c.client_id = new_client_id();
         }
         c.paired_macs.retain(|m| !m.device_id.is_empty() && m.protocol == PAIRING_PROTOCOL);
+        c.paired_tvs.retain(|t| !t.device_id.is_empty() && t.protocol == PAIRING_PROTOCOL);
         if c.manual_host.as_deref().is_some_and(|h| h.trim().is_empty()) {
             c.manual_host = None;
         }
@@ -181,10 +190,20 @@ mod tests {
         let c = Config::from_json(&V020.replace(r#""lastPort": 57820"#, r#""lastPort": 57820, "protocol": 3"#));
         assert_eq!(c.paired_macs.len(), 1);
         let json = c.to_json();
-        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard", "allowOpenPc", "protocol"] {
+        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard", "allowOpenPc", "protocol", "pairedTvs", "tvSound"] {
             assert!(json.contains(&format!("\"{key}\"")), "missing {key}");
         }
         assert_eq!(Config::from_json(&json), c);
+    }
+
+    #[test]
+    fn tvs_are_not_macs() {
+        let mut c = Config::default();
+        c.paired_tvs.push(PairedMac { device_id: "0a1b2c3d4e5f".into(), ..Default::default() });
+        let c = Config::from_json(&c.to_json());
+        assert_eq!(c.paired_tvs.len(), 1);
+        assert!(c.find_paired("0a1b2c3d4e5f").is_none());
+        assert!(Config::from_json(V020).tv_sound, "missing key defaults to on");
     }
 
     #[test]

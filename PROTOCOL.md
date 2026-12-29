@@ -251,3 +251,31 @@ At most one session in either direction at a time: starting one while the other 
 
 `{"type":"hello","role":"pc_audio","sessionToken":"…"}`, then kind `1` audio packets with section 3's audio header:
 48 kHz stereo Int16LE, 10 ms or so each. Silence need not be sent. Nothing is sent while `audio` is off.
+
+## 7. PC on a TV
+
+The PC's screen on a DeskBeam TV app, without a Mac. The **TV** listens and the PC dials, so Windows needs no inbound
+firewall rule. The TV listens only while its app is on screen.
+
+### 7.1 Discovery, pairing, control channel
+
+- The TV announces `_deskbeam-tv._tcp` on port `57821` with TXT `v=3`, `name=<TV's name>`, `id=<deviceId>`.
+- Every socket opens as in section 1: the PC is the client and the Noise initiator, the TV answers `welcome`. Pairing
+  uses the same 12-character code, shown on the TV for 5 minutes and void after one use or 5 tries.
+- PC → TV `{"type":"hello","role":"control","clientName":"…","version":"2.2.0"}`; the TV answers `pair_ok` (with
+  `sharedSecret`, as a Mac does) or `auth_ok`.
+- The PC sends `ping` every 2 s, the TV answers `pong`. 7 s of silence ends the connection for either side.
+
+### 7.2 A share
+
+1. PC → TV `{"type":"share_start","audio":true}`.
+2. TV → PC `pc_start` of section 6.1 with `maxWidth` and `maxHeight` added: the PC scales the picture down to fit, keeping
+   its shape. Or `pc_error`.
+3. The PC opens `pc_video` and `pc_audio` to the TV and they run as in section 6, with these differences:
+   - The PC always shows its primary monitor. `monitor` is ignored, and so is any `input`.
+   - The pointer is drawn into the picture and no `cursor` is sent.
+   - The TV acknowledges **every** frame it shows with `frame_ack` (section 5.2). The PC keeps at
+     most 3 frames unacknowledged and skips captures beyond that, so a bad moment of Wi-Fi costs frames, not delay. It
+     goes on by itself when no `frame_ack` comes for 500 ms.
+4. Either side ends the share with `pc_stop`; closing the control connection ends it too. The newest share wins the TV's
+   screen, whether it comes from a Mac or a PC.
