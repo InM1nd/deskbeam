@@ -101,8 +101,13 @@ pub fn hello_tv(client_name: &str, version: &str) -> String {
 }
 
 /// Protocol §7.2: asks the TV for a `pc_start`.
-pub fn share_start(audio: bool) -> String {
-    json!({ "type": "share_start", "audio": audio }).to_string()
+pub fn share_start(audio: bool, stats: bool) -> String {
+    json!({ "type": "share_start", "audio": audio, "stats": stats }).to_string()
+}
+
+/// Protocol §7.2: changes during a share.
+pub fn share_options(stats: bool) -> String {
+    json!({ "type": "share_options", "stats": stats }).to_string()
 }
 
 pub fn pc_stop() -> String {

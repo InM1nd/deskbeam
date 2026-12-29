@@ -9,9 +9,9 @@
 - **Cursor Shape Sync** — while controlling the Mac, the zero-latency local Windows cursor takes the Mac's exact cursor shape (I-beam, hand, resize arrows…), cached by hash.
 - **LTR recovery** — DeskBeam acknowledges decoded frames (~every 150 ms), so after a network drop the Mac can refresh from a Long-Term Reference frame instead of sending a full keyframe.
 - **Floating translucent HUD** over the stream: live resolution, FPS, codec, decode ms, bitrate, plus 1-click Fit/Fill, Sound, Control, Window/Fullscreen, and Close.
-- **Dark Windows 11 Fluent UI** — rounded dark cards, pill toggles, dark title bars, custom multi-resolution app icon, and a live status dot in the tray.
-- **Open PC** — the Mac can open this PC: hardware HEVC / H.264 encoding on the GPU that owns the monitor (Desktop Duplication → GPU colour conversion → Media Foundation hardware encoder, no pixel on the CPU), PC sound, and the Mac's mouse and keyboard by scan code. Only paired Macs, only while **Allow paired Macs to open this PC** is on.
-- **PC on a TV** — one hotkey (`Ctrl+Alt+T`) shows this PC's main monitor on a TV that runs the DeskBeam app, tuned for games: no Mac needed.
+- **One window for everything** — the TV, the Mac and the app itself on the left, everything about the chosen one on the right. Changes apply at once. English and Russian. Double-click the tray icon to open it.
+- **Open PC** — the Mac can open this PC: hardware HEVC / H.264 encoding on the GPU that owns the monitor (Desktop Duplication → GPU colour conversion → Media Foundation hardware encoder, no pixel on the CPU), PC sound, and the Mac's mouse and keyboard by scan code. Only paired Macs, only while **Access to this computer** is on.
+- **PC on a TV** — one button or hotkey (`Ctrl+Alt+T`) shows this PC's screen on a TV that runs the DeskBeam app, tuned for games, with presets for quality and weak Wi-Fi: no Mac needed.
 - **Auto-discovery & GitHub auto-updates** — finds your Mac via Bonjour (`_deskbeam._tcp`) and updates itself from GitHub Releases with SHA-256 verification.
 
 ---
@@ -25,16 +25,16 @@
 
 **Requirements:** Windows 10 (1903+) or Windows 11 x64. For HEVC (H.265) decoding, Windows **HEVC Video Extensions** must be installed (already present on most PCs); if unavailable, DeskBeam automatically negotiates H.264.
 
-Upgrading from older versions is automatic via **Check for Updates…** in the tray — settings (`%LOCALAPPDATA%\DeskBeam\config.json`) are preserved. **DeskBeam 2.0 speaks protocol v3 only:** pair each Mac once more (old pairings are not used any more), and update Cyclop on the Mac — an older Cyclop shows as "Update Cyclop on your Mac".
+Upgrading from older versions is automatic via **Check for updates…** in the tray — settings (`%LOCALAPPDATA%\DeskBeam\config.json`) are preserved. **DeskBeam 2.0 speaks protocol v3 only:** pair each Mac once more (old pairings are not used any more), and update Cyclop on the Mac — an older Cyclop shows as "Update Cyclop on your Mac".
 
 ---
 
 ## Pairing with Cyclop (Mac)
 
 1. On your Mac, open Cyclop's **DeskBeam** tab and click **Pair** (**Pair PC** before Cyclop 0.21). A 12-character pairing code appears, like `K7QM-2XWP-D4NR` (valid for 5 minutes).
-2. On Windows, the **Pair with Mac** dialog opens automatically on first run (or via tray menu → **Pair with Mac…**).
+2. On Windows, open the window (it opens by itself on the first run) and choose **Mac → Connect**, or **+ Add a device** at any time.
 3. Select the discovered Mac — or enter its address manually (`192.168.1.42:57820` or a Tailscale MagicDNS hostname).
-4. Type or paste the code (case, spaces and dashes don't matter) and click **Pair**. DeskBeam will reconnect automatically from now on.
+4. Type or paste the code (case, spaces and dashes don't matter) and click **Connect**. DeskBeam will reconnect automatically from now on.
 
 The code never crosses the network: it keys the encrypted handshake, and the Mac then hands over a fresh 256-bit secret. That secret is encrypted with Windows DPAPI (`CurrentUser`) in `%LOCALAPPDATA%\DeskBeam\config.json`. A wrong code or a Mac that forgot this PC never deletes it.
 
@@ -50,7 +50,7 @@ Start sharing with 1 click from the **display icon in Cyclop's notch header** or
 | `Ctrl+Alt+C` | Toggle remote mouse & keyboard Control (when enabled on Mac) |
 | `Ctrl+Alt+F` | Toggle **Fit** (whole Mac screen) ↔ **Fill** (edge-to-edge crop) |
 | `Ctrl+Alt+M` | Mute / unmute Mac audio on Windows |
-| `Ctrl+Alt+T` | Start / stop showing this PC's main monitor on the paired TV (works anywhere, not only in the viewer) |
+| `Ctrl+Alt+T` | Start / stop showing this PC's screen on the paired TV (works anywhere; can be changed in the window) |
 | `Ctrl+Alt+H` | Show / hide the floating HUD bar |
 | `Ctrl+Alt+Q` | Close viewer (always works, even when Control is ON) |
 | `Esc` | Control OFF: close viewer. Control ON: forwarded to Mac |
@@ -62,14 +62,14 @@ Move the cursor to the top edge of the viewer (or press `Ctrl+Alt+H`) to show th
 While controlling the Mac, the HUD waits ~350 ms at the very top edge so it never gets in the way of the Mac menu bar, and hides automatically after 2.5 s.
 
 ### Remote Control & Clipboard
-- **Remote Control:** forwards mouse movement (coalesced to ~120 Hz), clicks, drags, vertical/horizontal scroll, and physical key codes (`KeyboardEvent.code`) to the Mac. Enable **Swap Ctrl ↔ Cmd** in Settings to use `Ctrl+C` / `Ctrl+V` as `Cmd+C` / `Cmd+V`.
-- **Shared Clipboard:** copies plain text (up to 256 KiB, LF ⇄ CRLF normalized, echo-guarded) automatically between Mac and Windows while connected. Toggleable via **Sync clipboard** in Settings.
+- **Remote Control:** forwards mouse movement (coalesced to ~120 Hz), clicks, drags, vertical/horizontal scroll, and physical key codes (`KeyboardEvent.code`) to the Mac. Turn on **Ctrl works as Cmd** to use `Ctrl+C` / `Ctrl+V` as `Cmd+C` / `Cmd+V`.
+- **Shared Clipboard:** copies plain text (up to 256 KiB, LF ⇄ CRLF normalized, echo-guarded) automatically between Mac and Windows while connected. **Shared clipboard** turns it off.
 
 ---
 
 ## Open PC (control this PC from your Mac)
 
-Start it from Cyclop on the Mac. While a session runs, the tray tooltip says **"&lt;Mac&gt; is controlling this PC"**, and the tray menu has **Stop remote session**; quitting DeskBeam stops it too. Turn **Allow paired Macs to open this PC** off in Settings to refuse every request (it is on by default).
+Start it from Cyclop on the Mac. While a session runs, the tray tooltip says **"&lt;Mac&gt; is controlling this PC"**, and the tray menu has **Stop remote session**; quitting DeskBeam stops it too. Turn **Access to this computer** off (window → Mac) to refuse every request (it is on by default).
 
 - **Picture:** the selected monitor (switchable from the Mac) at its own resolution (scaled down only above 4K), up to the Mac's frame rate and the monitor's refresh rate. The GPU's own HEVC or H.264 encoder is used (low latency, constant bitrate, no B-frames); Microsoft's software H.264 encoder is the fallback. A still screen costs nothing: after a few refinement frames nothing is sent until something changes.
 - **Sound:** whatever the PC plays (default output device, followed when it changes), 48 kHz stereo.
@@ -111,14 +111,22 @@ Updates: when a newer release is out, the app shows **Update to …**. The first
 
 ## PC on a TV (games)
 
-Shows this PC's main monitor on a TV with the DeskBeam app, picture and sound. It works without a Mac.
+Shows this PC's screen on a TV with the DeskBeam app, picture and sound. It works without a Mac.
 
-1. Once: on the TV open DeskBeam and choose **Connect a PC**. On the PC double-click the tray icon, press **Share to TV** and enter the code from the TV. The picture appears right away.
-2. From then on: open DeskBeam on the TV and press **Share to TV** or **`Ctrl+Alt+T`** on the PC, the keys also from inside a game. The same keys, the tray menu or **Back** on the TV stop it. If the TV app is not open yet, the PC waits for it for two minutes.
+1. Once: on the TV open DeskBeam and choose **Connect a PC**. On the PC double-click the tray icon, press **Connect** and enter the code from the TV. The picture appears right away.
+2. From then on: open DeskBeam on the TV and press **Start** or **`Ctrl+Alt+T`** on the PC, the keys also from inside a game. The same keys, the tray menu or **Back** on the TV stop it. If the TV app is not open yet, the PC waits for it for two minutes.
 
-- **Always the main monitor**, whatever is in front, so a second monitor with your messages never ends up on the TV.
-- **60 frames a second, at most 1440p.** Mouse, wheel and gamepad stay on the PC; nothing is controlled from the TV.
-- **Sound on the TV** in the tray menu can be switched off, also during a share.
+Everything below can be changed during a share:
+
+| Setting | |
+|---|---|
+| **Game / Quality / Weak Wi-Fi** | 1440p at 30 Mbit/s with the encoder's quick mode; the screen's own size (up to 4K) at 90 Mbit/s with its finest mode; 1080p at 15 Mbit/s |
+| **Screen** | The main monitor unless you pick another one. DeskBeam never follows the window in front, so a second monitor with your messages does not end up on the TV by itself |
+| **Resolution** | 1080p, 1440p or 4K, never more than the screen has |
+| **Sound plays** | On the TV (the PC is muted meanwhile), on the PC, or on both |
+| **Numbers over the picture** | Frame rate, data rate, decoding time and Wi-Fi queue on the TV |
+
+- **60 frames a second.** Mouse, wheel and gamepad stay on the PC; nothing is controlled from the TV.
 - A share and Open PC exclude each other.
 
 **For the lowest delay:** turn on the TV's **Game** picture mode (DeskBeam cannot do it for you), connect the PC by cable and the TV over 5 GHz Wi-Fi or by cable, and let the game run in borderless or full-screen mode on the main monitor. With a Bluetooth speaker on the TV, leave the sound on the PC.
@@ -130,13 +138,13 @@ Shows this PC's main monitor on a TV with the DeskBeam app, picture and sound. I
 All connections are initiated **from Windows**, to the Mac or to the TV, Open PC included (no inbound Windows Firewall rules required).
 If automatic Bonjour discovery is blocked by Windows:
 1. Open **Settings → Network & Internet → Wi-Fi / Ethernet → Network profile type → Private**.
-2. Or enter your Mac's `IP:port` (shown in Cyclop) or Tailscale address in **Manual Mac address**.
+2. Or enter your Mac's `IP:port` (shown in Cyclop) or Tailscale address in **Address** (window → Mac).
 
 ---
 
 ## Auto-Updates & Diagnostics
 
-DeskBeam checks [GitHub Releases](https://github.com/InM1nd/deskbeam/releases) 15 seconds after startup (and manually via **Check for Updates…**), verifies the downloaded `.exe` against `SHA256SUMS.txt`, swaps the binary with rollback protection, and relaunches.
+DeskBeam checks [GitHub Releases](https://github.com/InM1nd/deskbeam/releases) 15 seconds after startup (and manually via **Check**), verifies the downloaded `.exe` against `SHA256SUMS.txt`, swaps the binary with rollback protection, and relaunches.
 
 Runtime logs (selected GPU/CPU decoder, video/audio diagnostics): `%LOCALAPPDATA%\DeskBeam\deskbeam.log`.
 
@@ -166,6 +174,12 @@ A fake PC for testing a Mac implementation without Windows (macOS / Linux; pairs
 
 ```sh
 cargo run -p deskbeam-core --example fake_pc -- <mac-host> <port> <PAIRING-CODE|saved> --video clip.h264
+```
+
+A fake TV for testing the PC's share without a TV (pairs with the code `TESTTESTTEST` and prints what arrives):
+
+```sh
+cargo run -p deskbeam-core --example fake_tv -- --save folder
 ```
 
 To regenerate the embedded multi-resolution icon (`crates/deskbeam-win/assets/DeskBeam.ico`) after editing `deskbeam_core::icon`:

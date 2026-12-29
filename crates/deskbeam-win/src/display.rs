@@ -27,12 +27,6 @@ impl Monitor {
     pub fn scale(&self) -> f64 {
         self.dpi as f64 / 96.0
     }
-
-    pub fn label(&self, index: usize) -> String {
-        let name = self.device.trim_start_matches("\\\\.\\");
-        let primary = if self.primary { " (primary)" } else { "" };
-        format!("{}. {name} — {}×{} @ {}%{primary}", index + 1, self.width, self.height, (self.scale() * 100.0).round())
-    }
 }
 
 unsafe extern "system" fn enum_proc(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {

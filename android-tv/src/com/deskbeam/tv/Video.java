@@ -1,6 +1,8 @@
 package com.deskbeam.tv;
 
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -26,6 +28,11 @@ final class Video {
         void send(JSONObject message);
     }
 
+    /** The last second, for whoever wants to show it. */
+    interface Numbers {
+        void second(int fps, int height, double mbps, double decodeMs, double queueMs);
+    }
+
     /** A frame inside the decoder. */
     private static final class Frame {
         long pts, received; // µs, ns
@@ -34,6 +41,7 @@ final class Video {
 
     private final Surface surface;
     private final Sender sender;
+    private final Numbers numbers;
     /** A Mac wants to know what it can refer back to, a PC how much is on the way. */
     private final int ackFrames;
     private final HandlerThread thread = new HandlerThread("decoder", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
@@ -55,8 +63,11 @@ final class Video {
     private final long[] decodeNs = new long[4096], transitNs = new long[4096];
     private int count, late;
     private long bestTransit = Long.MAX_VALUE, statsSince = System.nanoTime(), bytes;
+    private int secondFrames;
+    private long secondSince = System.nanoTime(), secondBytes, secondDecode, secondTransit, lastTransit;
 
-    Video(Surface surface, int ackFrames, Sender sender) {
+    Video(Surface surface, int ackFrames, Sender sender, Numbers numbers) {
+        this.numbers = numbers;
         this.ackFrames = ackFrames;
         this.surface = surface;
         this.sender = sender;
@@ -73,6 +84,18 @@ final class Video {
         this.width = width;
         this.height = height;
         restart();
+    }
+
+    /** At 60 frames a second, in hardware. */
+    static boolean decodes4k() {
+        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (info.isEncoder() || !info.isHardwareAccelerated()) continue;
+            for (String type : info.getSupportedTypes()) {
+                if (type.equalsIgnoreCase(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                    && info.getCapabilitiesForType(type).getVideoCapabilities().areSizeAndRateSupported(3840, 2160, 60)) return true;
+            }
+        }
+        return false;
     }
 
     private void restart() {
@@ -136,8 +159,10 @@ final class Video {
             synchronized (decoding) {
                 decoding.add(frame);
                 bytes += size;
+                secondBytes += size;
                 long transit = now - pts * 1000;
                 bestTransit = Math.min(bestTransit, transit);
+                lastTransit = transit;
                 if (count < transitNs.length) transitNs[count] = transit;
             }
             codec.queueInputBuffer(index, 0, size, pts, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
@@ -193,6 +218,10 @@ final class Video {
                 if (done == null) return;
                 if (count < decodeNs.length) decodeNs[count++] = now - done.received;
                 if (now - done.received > 33_000_000) late++;
+                secondFrames++;
+                secondDecode += now - done.received;
+                secondTransit += lastTransit;
+                if (now - secondSince > 1_000_000_000L) second(now);
                 if (now - statsSince > STATS_NS) stats(now);
             }
             if (++unacked >= ackFrames || now - lastAck > ACK_NS) {
@@ -212,6 +241,15 @@ final class Video {
         public void onOutputFormatChanged(MediaCodec c, MediaFormat format) {
             Log.i(TAG, "output " + format);
         }
+    }
+
+    private void second(long now) {
+        double seconds = (now - secondSince) / 1e9, frames = secondFrames;
+        numbers.second((int) Math.round(frames / seconds), height, secondBytes * 8 / seconds / 1e6, secondDecode / frames / 1e6,
+            (secondTransit / frames - bestTransit) / 1e6);
+        secondFrames = 0;
+        secondBytes = secondDecode = secondTransit = 0;
+        secondSince = now;
     }
 
     /** Transit is against the best seen: the two clocks have nothing in common but their speed. */

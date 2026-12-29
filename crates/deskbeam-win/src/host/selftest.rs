@@ -1,13 +1,15 @@
 //! `DeskBeam.exe --selftest-host`: a headless check of everything Open PC needs on this PC. It prints the
 //! adapters and monitors, captures the primary monitor (GPU memory only), encodes 120 frames with each codec's
-//! chosen encoder, and opens the loopback device — then exits. No sockets, no input, nothing written to disk
+//! chosen encoder, runs a share to a TV without the TV, and opens the loopback device — then exits. No sockets, no input, nothing written to disk
 //! (log lines go to stderr instead of deskbeam.log), and no picture leaves the process: only encoded sizes and a
 //! not-black yes / no per monitor are printed.
 
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use deskbeam_core::config::Picture;
+use deskbeam_core::frames::{self, Frame};
 use deskbeam_core::pc;
 use deskbeam_core::protocol::Codec;
 
@@ -19,6 +21,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::capture::{self, Converter, Device, Duplication, Next};
 use super::encode::{Encoded, Encoder};
 use super::loopback;
+use super::stream::{self, Cmd, Out, Shared};
+use super::{Choice, Rect, Watch};
 
 const FRAMES: usize = 120;
 
@@ -65,6 +69,66 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
         return 0.0;
     }
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+/// A share to a TV with its settings changed while it runs, as `stream::run` sees it: every frame is acknowledged at
+/// once and dropped.
+fn share() -> bool {
+    let watch = Arc::new(Watch::new(Choice { monitor: None, picture: Picture::GAME }));
+    let shared = Arc::new(Shared { outstanding: AtomicU32::new(0), monitor: Arc::new(Mutex::new(Rect::default())) });
+    let start = pc::PcStart { session_token: String::new(), ws_port: None, codecs: vec![Codec::Hevc, Codec::H264], fps: 60, audio: false, monitor: None, max_size: Some((3840, 2160)) };
+    let (out_tx, mut out) = tokio::sync::mpsc::unbounded_channel();
+    let (cmds, cmd_rx) = mpsc::channel();
+    let thread = {
+        let (watch, shared) = (watch.clone(), shared.clone());
+        std::thread::spawn(move || stream::run(start, false, Some(watch), cmd_rx, out_tx, shared, Instant::now()))
+    };
+    let mut ok = true;
+    for (label, picture) in [("game", Picture::GAME), ("weak Wi-Fi", Picture::WEAK_WIFI), ("quality", Picture::QUALITY), ("game again", Picture::GAME)] {
+        watch.choice.lock().unwrap().picture = picture;
+        let changed = Instant::now();
+        let (mut configs, mut first, mut frames, mut bytes) = (Vec::new(), None, 0u32, 0usize);
+        while changed.elapsed() < Duration::from_millis(2500) {
+            match out.try_recv() {
+                Ok(Out::Config(_)) => configs.push(*watch.size.lock().unwrap()),
+                Ok(Out::Frame(f)) => {
+                    shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+                    if let Some(Frame::Video(v)) = frames::parse(&f) {
+                        let _ = cmds.send(Cmd::Ack(v.seq));
+                        // The first keyframe after the change starts the new picture.
+                        if first.is_some() || v.is_keyframe() {
+                            first.get_or_insert(changed.elapsed());
+                            frames += 1;
+                            bytes += f.len();
+                        }
+                    }
+                }
+                Ok(Out::Failed(e)) => {
+                    println!("share    {label}: FAIL {}", e.message);
+                    ok = false;
+                    break;
+                }
+                Ok(Out::Cursor(_)) => {}
+                Err(_) => std::thread::sleep(Duration::from_micros(500)),
+            }
+        }
+        let s = changed.elapsed().saturating_sub(first.unwrap_or_default()).as_secs_f64();
+        println!(
+            "share    {label}: {configs:?} after {} ms, {:.0} frames a second, {:.1} of {} Mbit/s",
+            first.map_or(-1, |d| d.as_millis() as i64),
+            f64::from(frames) / s,
+            bytes as f64 * 8e-6 / s,
+            picture.mbps
+        );
+        ok &= first.is_some();
+    }
+    drop(cmds);
+    drop(out);
+    let ended = Instant::now();
+    while !thread.is_finished() && ended.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ok && thread.is_finished()
 }
 
 /// Returns the process exit code.
@@ -178,12 +242,14 @@ pub fn run() -> i32 {
     let (w, h) = pc::encode_size(output.rect.width() as u32, output.rect.height() as u32, None);
     let fps = 60.min(capture::refresh_hz(&output.id));
     let mut failed = false;
-    for (label, codec, software, fast) in [
-        ("hevc", Codec::Hevc, false, false),
-        ("hevc for a TV", Codec::Hevc, false, true),
-        ("h264", Codec::H264, false, false),
-        ("h264 software", Codec::H264, true, false),
+    for (label, codec, software, tv) in [
+        ("hevc", Codec::Hevc, false, None),
+        ("hevc for a TV", Codec::Hevc, false, Some(Picture::GAME)),
+        ("hevc for a TV, fine", Codec::Hevc, false, Some(Picture::QUALITY)),
+        ("h264", Codec::H264, false, None),
+        ("h264 software", Codec::H264, true, None),
     ] {
+        let (bitrate, fast) = (tv.map(|p| p.mbps * 1_000_000), tv.is_some_and(|p| !p.fine));
         let mut conv = match Converter::new(&dev, &dupl, None, w, h, fps) {
             Ok(c) => c,
             Err(e) => {
@@ -195,7 +261,7 @@ pub fn run() -> i32 {
         let sink = Arc::new(move |e: Encoded| {
             let _ = tx.send((e, Instant::now()));
         });
-        let enc = if software { Encoder::open_software(&dev, w, h, fps, sink) } else { Encoder::open(codec, &dev, output.luid, w, h, fps, fast, sink) };
+        let enc = if software { Encoder::open_software(&dev, w, h, fps, None, sink) } else { Encoder::open(codec, &dev, output.luid, w, h, fps, bitrate, fast, sink) };
         let mut enc = match enc {
             Ok(e) => e,
             Err(e) => {
@@ -256,12 +322,13 @@ pub fn run() -> i32 {
         }
     }
     drop(dupl);
+    failed |= !share();
 
     match loopback::mix_format() {
         Ok(f) => {
             let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let p = packets.clone();
-            let lb = loopback::Loopback::spawn(Arc::new(std::sync::atomic::AtomicBool::new(true)), Instant::now(), move |_| {
+            let lb = loopback::Loopback::spawn(Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(std::sync::atomic::AtomicBool::new(false)), Instant::now(), move |_| {
                 p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             });
             std::thread::sleep(Duration::from_millis(500));

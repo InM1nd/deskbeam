@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::audio::AudioPlayer;
 use crate::display::Monitor;
 use crate::hud::{self, HudCmd, HudState, WM_HUD_COMMAND};
+use crate::lang::t;
 use crate::paint::palette;
 use crate::network::{self, VideoSink};
 use crate::storage::Store;
@@ -452,8 +453,8 @@ impl Viewer {
         };
         let gpu = if self.stats.hardware.load(Ordering::Relaxed) { "GPU" } else { "CPU" };
         let mode = if self.info.mode == "extend" { "Extend" } else { "Mirror" };
-        let sound = if !self.mac_audio { "No sound" } else if self.muted { "Muted" } else { "Sound" };
-        let control = if !self.mac_control { "Control off on Mac" } else if self.control_on { "Control ON" } else { "Control OFF" };
+        let sound = if !self.mac_audio { t("No sound", "Без звука") } else if self.muted { t("Muted", "Звук выключен") } else { t("Sound", "Звук") };
+        let control = if !self.mac_control { t("Control off on Mac", "Управление выключено на Mac") } else if self.control_on { t("Control ON", "Управление включено") } else { t("Control OFF", "Управление выключено") };
         let title = format!(
             "DeskBeam — {} · {w}×{h} · {fps} fps · {} {gpu} · {mode} · {} · {sound} · {control}",
             self.info.mac_name,
@@ -526,7 +527,7 @@ impl Viewer {
 
     fn toggle_mute(&mut self) {
         if !self.mac_audio {
-            self.feedback("The Mac is not sending sound");
+            self.feedback(t("The Mac is not sending sound", "Mac не передаёт звук"));
             return;
         }
         self.muted = !self.muted;
@@ -534,15 +535,19 @@ impl Viewer {
             a.set_muted(self.muted);
         }
         ui::post(UiEvent::ViewerPrefs { fill: self.fill, muted: self.muted });
-        self.feedback(if self.muted { "Sound muted" } else { "Sound on" });
+        self.feedback(if self.muted { t("Sound muted", "Звук выключен") } else { t("Sound on", "Звук включён") });
     }
 
     fn toggle_control(&mut self) {
         if !self.mac_control {
-            self.feedback("Remote control is turned off on the Mac");
+            self.feedback(t("Remote control is turned off on the Mac", "Управление выключено на Mac"));
         } else {
             self.set_control(!self.control_on);
-            self.feedback(if self.control_on { "Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close" } else { "Control OFF · Esc to close" });
+            self.feedback(if self.control_on {
+                t("Control ON · Ctrl+Alt+C to release · Ctrl+Alt+Q to close", "Управление включено · Ctrl+Alt+C отпустить · Ctrl+Alt+Q закрыть")
+            } else {
+                t("Control OFF · Esc to close", "Управление выключено · Esc закрыть")
+            });
         }
     }
 
@@ -551,7 +556,7 @@ impl Viewer {
         let _ = self.video_tx.send(DecoderMsg::SetFill(self.fill));
         self.update_layout();
         ui::post(UiEvent::ViewerPrefs { fill: self.fill, muted: self.muted });
-        self.feedback(if self.fill { "Fill: edge to edge (cropped)" } else { "Fit: whole Mac screen" });
+        self.feedback(if self.fill { t("Fill: edge to edge (cropped)", "Без чёрных полос, края обрезаны") } else { t("Fit: whole Mac screen", "Экран Mac целиком") });
     }
 
     fn on_key(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Action {

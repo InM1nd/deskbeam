@@ -22,34 +22,27 @@ impl Rgb {
     pub fn colorref(self) -> COLORREF {
         COLORREF(self.0 as u32 | (self.1 as u32) << 8 | (self.2 as u32) << 16)
     }
-
-    pub fn mix(self, o: Rgb, t: f32) -> Rgb {
-        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-        Rgb(m(self.0, o.0), m(self.1, o.1), m(self.2, o.2))
-    }
 }
 
-/// The DeskBeam dark palette (Windows 11 Fluent, dark).
+/// The DeskBeam dark palette: neutral greys, and white for what is chosen or to be pressed.
 pub mod palette {
     use super::Rgb;
-    pub const BG: Rgb = Rgb::hex(0x111318);
-    pub const CARD: Rgb = Rgb::hex(0x181C24);
-    pub const BORDER: Rgb = Rgb::hex(0x262B36);
-    pub const FIELD: Rgb = Rgb::hex(0x12151B);
-    pub const ROW_HOVER: Rgb = Rgb::hex(0x1E232D);
-    pub const SURFACE: Rgb = Rgb::hex(0x232833);
-    pub const SURFACE_HOVER: Rgb = Rgb::hex(0x2C3240);
-    pub const SURFACE_BORDER: Rgb = Rgb::hex(0x323949);
-    pub const TEXT: Rgb = Rgb::hex(0xF0F2F6);
-    pub const MUTED: Rgb = Rgb::hex(0x8E96A4);
-    pub const DISABLED: Rgb = Rgb::hex(0x5A6170);
-    pub const ACCENT: Rgb = Rgb::hex(0x22D3EE);
-    pub const ACCENT_HOVER: Rgb = Rgb::hex(0x38E0F8);
-    pub const ACCENT_PRESSED: Rgb = Rgb::hex(0x16B4CC);
-    pub const ON_ACCENT: Rgb = Rgb::hex(0x06121A);
-    pub const GREEN: Rgb = Rgb::hex(0x34D399);
+    pub const BG: Rgb = Rgb::hex(0x0E0E0F);
+    pub const CARD: Rgb = Rgb::hex(0x161618);
+    pub const BORDER: Rgb = Rgb::hex(0x262629);
+    pub const FIELD: Rgb = Rgb::hex(0x0E0E0F);
+    pub const SURFACE: Rgb = Rgb::hex(0x232326);
+    pub const SURFACE_HOVER: Rgb = Rgb::hex(0x2C2C30);
+    pub const SURFACE_BORDER: Rgb = Rgb::hex(0x36363A);
+    pub const TEXT: Rgb = Rgb::hex(0xF4F4F5);
+    pub const MUTED: Rgb = Rgb::hex(0xA1A1A8);
+    pub const DISABLED: Rgb = Rgb::hex(0x5F5F66);
+    pub const ACCENT: Rgb = Rgb::hex(0xF4F4F5);
+    pub const ACCENT_HOVER: Rgb = Rgb::hex(0xFFFFFF);
+    pub const ACCENT_PRESSED: Rgb = Rgb::hex(0xD4D4D8);
+    pub const ON_ACCENT: Rgb = Rgb::hex(0x111113);
+    pub const GREEN: Rgb = Rgb::hex(0x4ADE80);
     pub const DANGER: Rgb = Rgb::hex(0xF87171);
-    pub const TOGGLE_OFF: Rgb = Rgb::hex(0x2A303C);
 }
 
 pub struct Canvas {
@@ -184,6 +177,9 @@ impl Canvas {
 
     /// GDI text straight onto the canvas. Only for opaque canvases (GDI leaves alpha undefined); ClearType ok.
     pub fn text(&mut self, text: &str, rc: RECT, font: HFONT, c: Rgb, flags: DRAW_TEXT_FORMAT) {
+        if text.is_empty() {
+            return; // with DT_END_ELLIPSIS Windows reads the character before the end
+        }
         unsafe {
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, c.colorref());

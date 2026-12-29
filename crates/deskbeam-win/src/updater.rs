@@ -8,6 +8,8 @@ use std::time::Duration;
 use deskbeam_core::sha256sums;
 use deskbeam_core::version::Version;
 
+use crate::lang::{t, tf};
+
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/InM1nd/deskbeam/releases/latest";
 const EXE_ASSET: &str = "DeskBeam-win-x64.exe";
 const SUMS_ASSET: &str = "SHA256SUMS.txt";
@@ -43,8 +45,8 @@ pub async fn check() -> Result<Option<UpdateInfo>, String> {
         .map_err(|e| e.to_string())?;
     match resp.status().as_u16() {
         404 => return Ok(None), // no releases yet
-        403 | 429 => return Err("GitHub API rate limit reached. Please try again later.".into()),
-        s if !(200..300).contains(&s) => return Err(format!("GitHub answered HTTP {s}.")),
+        403 | 429 => return Err(t("GitHub API rate limit reached. Please try again later.", "GitHub просит подождать. Попробуйте позже.").into()),
+        s if !(200..300).contains(&s) => return Err(tf!("GitHub answered HTTP {s}.", "GitHub ответил ошибкой {s}.")),
         _ => {}
     }
     let body = resp.bytes().await.map_err(|e| e.to_string())?;
@@ -93,7 +95,10 @@ pub async fn download(update: &UpdateInfo) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())?;
     let actual = sha256sums::sha256_hex(&exe);
     if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(format!("Checksum mismatch for the downloaded update (expected {expected}, got {actual}). The update was discarded."));
+        return Err(tf!(
+            "Checksum mismatch for the downloaded update (expected {expected}, got {actual}). The update was discarded.",
+            "Контрольная сумма обновления не совпала (ожидалась {expected}, получена {actual}). Обновление не установлено."
+        ));
     }
     let target = std::env::temp_dir().join(format!("DeskBeam-update-{}.exe", update.version));
     let partial = target.with_extension("exe.part");

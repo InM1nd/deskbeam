@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use deskbeam_core::config::PairedMac;
+use deskbeam_core::config::{Config, PairedMac};
 use deskbeam_core::endpoint::format_host;
 use deskbeam_core::pc::PcStart;
 use deskbeam_core::protocol::{self, Inbound};
@@ -14,7 +14,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio::time::{interval, sleep, timeout, Instant};
 
-use crate::host;
+use crate::host::{self, Choice, Watch};
+use crate::lang::{t, tf};
 use crate::network::{client_name, now_ms, Discovery, MediaAuth};
 use crate::secure_ws::{connect_secure, ConnectError, Key, SecureRx, SecureTx};
 use crate::storage::{log, Store};
@@ -29,12 +30,23 @@ const SILENCE: Duration = Duration::from_secs(7);
 const LAST_WORD: Duration = Duration::from_millis(500);
 
 pub enum Cmd {
-    /// Start sharing the primary monitor, or stop what runs. Never a guess at another monitor: a messenger's picture
-    /// viewer is a full-screen window too.
+    /// Start sharing, or stop what runs. The primary monitor unless the user picked another one, never a guess: a
+    /// messenger's picture viewer is a full-screen window too.
     Toggle,
     Pair { host: String, port: u16, code: String },
-    /// Whether the TV plays the PC's sound.
-    Sound(bool),
+    /// The settings of a share changed.
+    Settings,
+    /// Device id.
+    Forget(String),
+}
+
+/// What a running share does, once a second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Live {
+    /// Frames the TV showed.
+    pub fps: u32,
+    pub mbps: f32,
+    pub size: (u32, u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +75,23 @@ struct Tv {
     disc: Arc<Discovery>,
     rx: UnboundedReceiver<Cmd>,
     sound: Arc<AtomicBool>,
+    mute: Arc<AtomicBool>,
+    watch: Arc<Watch>,
+    /// The TV being waited for or shared to.
+    current: String,
 }
 
 pub fn start(rt: &tokio::runtime::Runtime, store: Arc<Store>, disc: Arc<Discovery>) -> UnboundedSender<Cmd> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let sound = Arc::new(AtomicBool::new(store.get().tv_sound));
-    rt.spawn(Tv { store, disc, rx, sound }.run());
+    let cfg = store.get();
+    let watch = Arc::new(Watch::new(choice(&cfg)));
+    let (sound, mute) = (Arc::new(AtomicBool::new(cfg.tv_sound)), Arc::new(AtomicBool::new(cfg.tv_mute_pc)));
+    rt.spawn(Tv { store, disc, rx, sound, mute, watch, current: String::new() }.run());
     tx
+}
+
+fn choice(cfg: &Config) -> Choice {
+    Choice { monitor: cfg.tv_monitor.clone(), picture: cfg.tv_picture }
 }
 
 fn state(s: State) {
@@ -100,12 +122,12 @@ async fn answer(rx: &mut SecureRx, kind: &str) -> Result<Inbound, String> {
                 return Ok(m);
             }
             if m.kind == "pc_error" {
-                return Err(m.message.unwrap_or_else(|| "the TV refused".into()));
+                return Err(m.message.unwrap_or_else(|| t("the TV refused", "телевизор отказал").into()));
             }
         }
     })
     .await
-    .unwrap_or_else(|_| Err("the TV did not answer".into()))
+    .unwrap_or_else(|_| Err(t("the TV did not answer", "телевизор не ответил").into()))
 }
 
 impl Tv {
@@ -119,7 +141,7 @@ impl Tv {
                 }
                 Cmd::Pair { host, port, code } => {
                     let (ok, message) = match self.pair(&host, port, &code).await {
-                        Ok(name) => (true, format!("Paired with {name}. Ctrl+Alt+T stops and starts sharing.")),
+                        Ok(name) => (true, tf!("Paired with {name}.", "{name} подключён.")),
                         Err(e) => (false, e),
                     };
                     ui::post(UiEvent::PairResult { ok, message });
@@ -128,24 +150,29 @@ impl Tv {
                         return;
                     }
                 }
-                Cmd::Sound(on) => self.sound.store(on, Ordering::Relaxed),
+                cmd => {
+                    self.command(Some(cmd));
+                }
             }
         }
     }
 
     /// Returns the TV's name.
     async fn pair(&self, host: &str, port: u16, code: &str) -> Result<String, String> {
-        let Some(code) = secure::normalize_code(code) else { return Err("Enter the 12-character code shown on the TV.".into()) };
+        let Some(code) = secure::normalize_code(code) else { return Err(t("Enter the 12-character code shown on the TV.", "Введите 12 знаков кода с телевизора.").into()) };
         let client_id = self.store.get().client_id;
         let (mut tx, mut rx, welcome) = connect_secure(host, port, &client_id, Key::Pairing { code: &code }).await.map_err(|e| match e {
-            ConnectError::Rejected { reason, .. } if reason == "pairing_inactive" => "The TV shows no code. Choose Connect a PC on the TV first.".to_string(),
-            ConnectError::Rejected { reason, .. } if reason == "bad_key" => "Wrong or expired code. Check the code on the TV and try again.".to_string(),
-            e => format!("Could not reach the TV at {}:{port} ({e}). Is DeskBeam open on it?", format_host(host)),
+            ConnectError::Rejected { reason, .. } if reason == "pairing_inactive" => t("The TV shows no code. Choose Connect a PC on the TV first.", "На телевизоре нет кода. Сначала выберите на нём «Подключить компьютер».").to_string(),
+            ConnectError::Rejected { reason, .. } if reason == "bad_key" => t("Wrong or expired code. Check the code on the TV and try again.", "Код не подошёл или устарел. Сверьте его с телевизором и попробуйте ещё раз.").to_string(),
+            e => {
+                let host = format_host(host);
+                tf!("Could not reach the TV at {host}:{port} ({e}). Is DeskBeam open on it?", "Телевизор {host}:{port} не отвечает ({e}). Открыт ли на нём DeskBeam?")
+            },
         })?;
         tx.send_json(&protocol::hello_tv(&client_name(), crate::VERSION)).await?;
         let m = answer(&mut rx, "pair_ok").await?;
-        let secret = m.shared_secret.map(|s| s.to_ascii_lowercase()).filter(|s| secure::secret_psk(s).is_some()).ok_or("The TV sent an invalid pairing response.")?;
-        let encrypted_secret = crate::storage::protect(&secret).ok_or("Windows could not store the key.")?;
+        let secret = m.shared_secret.map(|s| s.to_ascii_lowercase()).filter(|s| secure::secret_psk(s).is_some()).ok_or(t("The TV sent an invalid pairing response.", "Телевизор прислал неверный ответ."))?;
+        let encrypted_secret = crate::storage::protect(&secret).ok_or(t("Windows could not store the key.", "Windows не смогла сохранить ключ."))?;
         let tv = PairedMac {
             device_id: welcome.device_id,
             device_name: welcome.device_name.clone(),
@@ -186,6 +213,7 @@ impl Tv {
                 ui::post(UiEvent::OpenTvPairDialog);
                 return true;
             };
+            self.current = tv.device_id.clone();
             state(State::Waiting(tv.device_name.clone()));
             let mut shared = false;
             let end = match endpoint {
@@ -198,16 +226,23 @@ impl Tv {
             let End::Lost(why) = &end else { break end };
             log(&format!("tv: {}: {why}", tv.device_name));
             if waiting_since.elapsed() > WAIT_FOR_TV {
-                break End::Failed(format!("{} does not answer. Open DeskBeam on the TV and try again.", tv.device_name));
+                break End::Failed({
+                    let name = &tv.device_name;
+                    tf!("{name} does not answer. Open DeskBeam on the TV and try again.", "{name} не отвечает. Откройте DeskBeam на телевизоре и попробуйте ещё раз.")
+                });
             }
             tokio::select! {
                 _ = sleep(RETRY) => {}
                 cmd = self.rx.recv() => if let Some(end) = self.command(cmd) { break end },
             }
         };
+        self.current.clear();
         state(State::Off);
         match end {
-            End::Failed(message) => ui::post(UiEvent::TvFailed(message)),
+            End::Failed(message) => {
+                log(&format!("tv: {message}"));
+                ui::post(UiEvent::TvFailed(message));
+            }
             End::Unpaired => ui::post(UiEvent::OpenTvPairDialog),
             End::Quit => return false,
             End::Stopped | End::Lost(_) => {}
@@ -220,12 +255,20 @@ impl Tv {
         match cmd {
             None => Some(End::Quit),
             Some(Cmd::Toggle) => Some(End::Stopped),
-            Some(Cmd::Sound(on)) => {
-                self.sound.store(on, Ordering::Relaxed);
+            Some(Cmd::Settings) => {
+                let cfg = self.store.get();
+                self.sound.store(cfg.tv_sound, Ordering::Relaxed);
+                self.mute.store(cfg.tv_mute_pc, Ordering::Relaxed);
+                *self.watch.choice.lock().unwrap() = choice(&cfg);
                 None
             }
+            Some(Cmd::Forget(id)) => {
+                self.store.update(|c| c.paired_tvs.retain(|t| !t.device_id.eq_ignore_ascii_case(&id)));
+                ui::post(UiEvent::DevicesChanged);
+                id.eq_ignore_ascii_case(&self.current).then_some(End::Stopped)
+            }
             Some(Cmd::Pair { .. }) => {
-                ui::post(UiEvent::PairResult { ok: false, message: "Stop sharing to the TV first.".into() });
+                ui::post(UiEvent::PairResult { ok: false, message: t("Stop sharing to the TV first.", "Сначала остановите показ на телевизоре.").into() });
                 None
             }
         }
@@ -235,8 +278,9 @@ impl Tv {
         let secret = crate::storage::unprotect(&tv.encrypted_secret).and_then(|s| secure::secret_psk(&s));
         let Some(psk) = secret else { return End::Unpaired };
         let auth = MediaAuth { client_id: self.store.get().client_id, device_id: tv.device_id.to_ascii_lowercase(), psk };
+        let mut stats = self.store.get().tv_stats;
         // Connecting and asking, unless the user changes their mind meanwhile.
-        let opening = open(host, port, auth.clone(), self.sound.load(Ordering::Relaxed));
+        let opening = open(host, port, auth.clone(), self.sound.load(Ordering::Relaxed), stats);
         tokio::pin!(opening);
         let (mut tx, mut rx, mut start) = loop {
             tokio::select! {
@@ -247,14 +291,16 @@ impl Tv {
                 cmd = self.rx.recv() => if let Some(end) = self.command(cmd) { return end },
             }
         };
-        start.monitor = None; // the primary one, whatever the TV asks for
+        start.monitor = None; // not the TV's to choose
         self.remember(PairedMac { last_host: Some(host.to_string()), last_port: port as i32, ..tv.clone() });
-        let params = host::Params { host: host.to_string(), port, auth, start, secure_desktop: false, audio: self.sound.clone(), tv: true };
+        let params = host::Params { host: host.to_string(), port, auth, start, secure_desktop: false, audio: self.sound.clone(), mute: self.mute.clone(), tv: Some(self.watch.clone()) };
         let (stop, stop_rx) = oneshot::channel();
         let mut running = tokio::spawn(host::run(params, stop_rx));
         state(State::Sharing(tv.device_name.clone()));
         *shared = true;
 
+        let mut second = interval(Duration::from_secs(1));
+        let mut before = (Instant::now(), self.watch.shown.load(Ordering::Relaxed), self.watch.bytes.load(Ordering::Relaxed));
         let mut ping = interval(PING);
         let mut heard = Instant::now();
         let mut finished = false;
@@ -266,7 +312,7 @@ impl Tv {
                         Ok(Ok(())) => End::Lost("the picture's connection closed".into()),
                         Ok(Err(f)) if f.reason == "internal" => End::Lost(f.to_string()), // a socket that did not open
                         Ok(Err(f)) => End::Failed(f.message),
-                        Err(_) => End::Failed("The share ended unexpectedly.".into()),
+                        Err(_) => End::Failed(t("The share ended unexpectedly.", "Показ неожиданно прервался.").into()),
                     };
                 }
                 m = message(&mut rx) => match m {
@@ -275,7 +321,7 @@ impl Tv {
                         heard = Instant::now();
                         match m.kind.as_str() {
                             "pc_stop" => break End::Stopped,
-                            "pc_error" => break End::Failed(m.message.unwrap_or_else(|| "The TV ended the share.".into())),
+                            "pc_error" => break End::Failed(m.message.unwrap_or_else(|| t("The TV ended the share.", "Телевизор завершил показ.").into())),
                             _ => {} // pong
                         }
                     }
@@ -288,7 +334,24 @@ impl Tv {
                         break End::Lost(e);
                     }
                 }
-                cmd = self.rx.recv() => if let Some(end) = self.command(cmd) { break end },
+                _ = second.tick() => {
+                    let now = (Instant::now(), self.watch.shown.load(Ordering::Relaxed), self.watch.bytes.load(Ordering::Relaxed));
+                    let s = (now.0 - before.0).as_secs_f32();
+                    if s > 0.5 {
+                        let (frames, bytes) = (now.1.wrapping_sub(before.1), now.2.wrapping_sub(before.2));
+                        let size = *self.watch.size.lock().unwrap();
+                        ui::post(UiEvent::TvLive(Live { fps: (frames as f32 / s).round() as u32, mbps: bytes as f32 * 8e-6 / s, size }));
+                        before = now;
+                    }
+                }
+                cmd = self.rx.recv() => {
+                    if let Some(end) = self.command(cmd) { break end }
+                    let now = self.store.get().tv_stats;
+                    if now != stats {
+                        stats = now;
+                        if let Err(e) = tx.send_json(&protocol::share_options(stats)).await { break End::Lost(e) }
+                    }
+                }
             }
         };
         // Back on the TV closes the picture and says pc_stop, in either order: without this look a Back could pass for a
@@ -312,15 +375,15 @@ impl Tv {
     }
 }
 
-async fn open(host: &str, port: u16, auth: MediaAuth, sound: bool) -> Result<(SecureTx, SecureRx, PcStart), End> {
+async fn open(host: &str, port: u16, auth: MediaAuth, sound: bool, stats: bool) -> Result<(SecureTx, SecureRx, PcStart), End> {
     let (mut tx, mut rx, _) = connect_secure(host, port, &auth.client_id, auth.key()).await.map_err(|e| match e {
         ConnectError::Rejected { .. } => End::Unpaired,
         e => End::Lost(e.to_string()),
     })?;
     tx.send_json(&protocol::hello_tv(&client_name(), crate::VERSION)).await.map_err(End::Lost)?;
     answer(&mut rx, "auth_ok").await.map_err(End::Lost)?;
-    tx.send_json(&protocol::share_start(sound)).await.map_err(End::Lost)?;
+    tx.send_json(&protocol::share_start(sound, stats)).await.map_err(End::Lost)?;
     let m = answer(&mut rx, "pc_start").await.map_err(End::Lost)?;
-    let start = PcStart::from_inbound(&m).ok_or_else(|| End::Failed("The TV sent an invalid answer. Update DeskBeam on the TV.".into()))?;
+    let start = PcStart::from_inbound(&m).ok_or_else(|| End::Failed(t("The TV sent an invalid answer. Update DeskBeam on the TV.", "Телевизор прислал неверный ответ. Обновите на нём DeskBeam.").into()))?;
     Ok((tx, rx, start))
 }

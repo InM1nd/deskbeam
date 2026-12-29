@@ -23,6 +23,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::lang::t;
 use crate::paint::{palette, Canvas, Rgb};
 use crate::ui;
 
@@ -247,10 +248,10 @@ impl Hud {
     fn labels(&self) -> Vec<(HudCmd, &'static str)> {
         let s = &self.state;
         vec![
-            (HudCmd::Fill, if s.fill { "Fill" } else { "Fit" }),
-            (HudCmd::Mute, if !s.audio { "No sound" } else if s.muted { "Muted" } else { "Sound" }),
-            (HudCmd::Control, "Control"),
-            (HudCmd::Fullscreen, if s.fullscreen { "Full screen" } else { "Window" }),
+            (HudCmd::Fill, if s.fill { t("Fill", "Без полос") } else { t("Fit", "Целиком") }),
+            (HudCmd::Mute, if !s.audio { t("No sound", "Без звука") } else if s.muted { t("Muted", "Звук выкл.") } else { t("Sound", "Звук") }),
+            (HudCmd::Control, t("Control", "Управление")),
+            (HudCmd::Fullscreen, if s.fullscreen { t("Full screen", "Весь экран") } else { t("Window", "Окно") }),
             (HudCmd::Close, ""),
         ]
     }

@@ -13,10 +13,11 @@ pub mod loopback;
 pub mod selftest;
 mod stream;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use deskbeam_core::config::Picture;
 use deskbeam_core::layout::Rect;
 use deskbeam_core::pc::{Input, PcStart};
 use deskbeam_core::protocol::{self, Inbound};
@@ -40,8 +41,34 @@ pub struct Params {
     pub secure_desktop: bool,
     /// Whether sound is sent; may change at any time.
     pub audio: Arc<AtomicBool>,
+    /// The PC itself is silent while its sound is sent; may change at any time.
+    pub mute: Arc<AtomicBool>,
     /// A TV (§7) only watches: the pointer is in the picture, and nothing it sends reaches the keyboard or mouse.
-    pub tv: bool,
+    pub tv: Option<Arc<Watch>>,
+}
+
+/// What the user picked for a TV; may change at any time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// None = the primary one.
+    pub monitor: Option<String>,
+    pub picture: Picture,
+}
+
+/// A share to a TV, seen from outside.
+pub struct Watch {
+    pub choice: Mutex<Choice>,
+    /// Size of the picture as it is sent.
+    pub size: Mutex<(u32, u32)>,
+    /// Frames the TV has shown, and bytes of video sent to it.
+    pub shown: AtomicU32,
+    pub bytes: AtomicU64,
+}
+
+impl Watch {
+    pub fn new(choice: Choice) -> Watch {
+        Watch { choice: Mutex::new(choice), size: Mutex::new((0, 0)), shown: AtomicU32::new(0), bytes: AtomicU64::new(0) }
+    }
 }
 
 /// One session at a time: Windows duplicates an output only once per process.
@@ -72,8 +99,8 @@ async fn join(handle: Option<std::thread::JoinHandle<()>>) {
 /// the `pc_error` to send otherwise. Every key and button is released before this returns.
 pub async fn run(p: Params, stop: oneshot::Receiver<()>) -> Result<(), Failure> {
     let Some(_slot) = Slot::take() else {
-        return Err(if p.tv {
-            Failure::new("disabled", "A Mac has this PC open. End that session first.")
+        return Err(if p.tv.is_some() {
+            Failure::new("disabled", crate::lang::t("A Mac has this PC open. End that session first.", "Этот компьютер открыт на Mac. Сначала закройте его там."))
         } else {
             Failure::new("internal", "This PC's screen is on a TV right now. Stop sharing it first.")
         });
@@ -84,7 +111,7 @@ pub async fn run(p: Params, stop: oneshot::Receiver<()>) -> Result<(), Failure> 
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let video = {
-        let (start, secure, tv, shared) = (p.start.clone(), p.secure_desktop, p.tv, shared.clone());
+        let (start, secure, tv, shared) = (p.start.clone(), p.secure_desktop, p.tv.clone(), shared.clone());
         std::thread::Builder::new()
             .name("deskbeam-capture".into())
             .spawn(move || unsafe {
@@ -134,6 +161,7 @@ async fn session(
 
     // Writers: video in the capture thread's order; audio on its own socket so it never waits behind a keyframe.
     let writer_shared = shared.clone();
+    let watch = p.tv.clone();
     let mut video_writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
             let sent = match m {
@@ -141,6 +169,9 @@ async fn session(
                 Out::Frame(f) => {
                     let r = vtx.send_media(&f).await;
                     writer_shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+                    if let Some(w) = &watch {
+                        w.bytes.fetch_add(f.len() as u64, Ordering::Relaxed);
+                    }
                     r
                 }
                 Out::Failed(f) => return Err(f),
@@ -160,7 +191,7 @@ async fn session(
             }
         }
     });
-    let loopback = loopback::Loopback::spawn(p.audio.clone(), epoch, move |f| {
+    let loopback = loopback::Loopback::spawn(p.audio.clone(), p.mute.clone(), epoch, move |f| {
         let _ = audio_tx.try_send(f); // a stalled socket drops sound rather than queueing it
     });
     let (in_tx, in_rx) = std::sync::mpsc::channel();
@@ -178,8 +209,11 @@ async fn session(
                 Some(Ok(Plain::Json(text))) => {
                     let Some(msg) = Inbound::parse(&text) else { continue };
                     match msg.kind.as_str() {
-                        "input" | "release_all" | "pc_options" if p.tv => {}
-                        "frame_ack" => if let Some(seq) = msg.seq { let _ = cmd_tx.send(Cmd::Ack(seq)); },
+                        "input" | "release_all" | "pc_options" if p.tv.is_some() => {}
+                        "frame_ack" => if let Some(seq) = msg.seq {
+                            if let Some(w) = &p.tv { w.shown.fetch_add(1, Ordering::Relaxed); }
+                            let _ = cmd_tx.send(Cmd::Ack(seq));
+                        },
                         "input" => match Input::parse(&text) {
                             Some(i) => { let _ = in_tx.send(input::Cmd::Input(i)); }
                             None => log("host: dropped a malformed input message"),

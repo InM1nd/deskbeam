@@ -9,11 +9,15 @@ final class Screen {
         void picture(int width, int height);
 
         void streamEnded();
+
+        void numbers(int fps, int height, double mbps, double decodeMs, double queueMs);
     }
 
     private final Listener listener;
     private Surface surface;
     private Share share;
+    /** The sender wants its numbers over the picture. */
+    private volatile boolean stats;
 
     Screen(Listener listener) {
         this.listener = listener;
@@ -30,6 +34,7 @@ final class Screen {
      */
     Share begin(int ackFrames, Runnable goodbye) {
         end(null, true);
+        stats = false;
         synchronized (this) {
             return share = surface == null ? null : new Share(this, surface, ackFrames, goodbye);
         }
@@ -46,6 +51,14 @@ final class Screen {
         if (tellSender) ended.goodbye.run();
         ended.stop();
         listener.streamEnded();
+    }
+
+    void setStats(boolean on) {
+        stats = on;
+    }
+
+    void numbers(int fps, int height, double mbps, double decodeMs, double queueMs) {
+        listener.numbers(stats ? fps : -1, height, mbps, decodeMs, queueMs);
     }
 
     void picture(int width, int height) {

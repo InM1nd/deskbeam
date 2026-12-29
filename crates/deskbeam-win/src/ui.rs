@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use deskbeam_core::endpoint::Endpoint;
+use deskbeam_core::hotkey::Hotkey;
 use deskbeam_core::protocol::{Codec, CursorImage};
 use std::sync::OnceLock;
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -21,7 +22,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, GetTextFaceW, SelectObject, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FONT_QUALITY,
     HDC, HFONT, OUT_DEFAULT_PRECIS,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, LoadImageW, MessageBoxW, PostMessageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MB_SETFOREGROUND,
     MB_TOPMOST, SM_CXICON, SM_CXSMICON, WM_APP,
@@ -85,7 +86,6 @@ pub enum UiEvent {
     /// The user agreed to install this update: download + verify it.
     InstallUpdate(UpdateInfo),
     UpdateDownloaded(Result<PathBuf, String>),
-    OpenPairDialog,
     /// The viewer changed the default Fit/Fill or mute state.
     ViewerPrefs { fill: bool, muted: bool },
     /// Clipboard text the Mac sent (Protocol §2.8).
@@ -95,8 +95,19 @@ pub enum UiEvent {
     TvFailed(String),
     TvsDiscovered(Vec<Endpoint>),
     OpenTvPairDialog,
-    /// Ctrl+Alt+T, or the button in Settings.
+    /// The shortcut, or the button in the window.
     ToggleTv,
+    /// Once a second during a share.
+    TvLive(crate::tv::Live),
+    /// Something about the share was changed in the window or the tray.
+    TvSettings,
+    ForgetTv(String),
+    /// A device was added or forgotten.
+    DevicesChanged,
+    /// The next keys are for the window: the shortcut must not act on them.
+    HotkeyRecording,
+    /// What was pressed; None = never mind.
+    HotkeyPicked(Option<Hotkey>),
 }
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -178,6 +189,7 @@ pub fn font(dpi: u32, pt: f32, weight: i32, faces: &[&str], quality: FONT_QUALIT
 
 pub const UI_FACES: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
 pub const DISPLAY_FACES: &[&str] = &["Segoe UI Variable Display", "Segoe UI"];
+pub const ICON_FACES: &[&str] = &["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 pub const MONO_FACES: &[&str] = &["Cascadia Mono", "Consolas"];
 
 /// The embedded application icon (resource 1 from build.rs) at the large and small system sizes. Loaded once,
@@ -196,6 +208,19 @@ pub fn app_icons() -> (HICON, HICON) {
 
 fn dwm_set(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: u32) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd, attr, &value as *const u32 as *const _, 4).is_ok() }
+}
+
+/// Popup menus as dark as the windows. Exported by number only (1903 and later); without it they stay light.
+pub fn dark_menus() {
+    const SET_PREFERRED_APP_MODE: usize = 135;
+    const FORCE_DARK: i32 = 2;
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryW(windows::core::w!("uxtheme.dll")) else { return };
+        if let Some(f) = GetProcAddress(uxtheme, PCSTR(std::ptr::without_provenance(SET_PREFERRED_APP_MODE))) {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(FORCE_DARK);
+        }
+    }
 }
 
 /// Windows 11 dark title bar in the app palette with rounded corners (each attribute is ignored where unsupported).

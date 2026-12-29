@@ -19,5 +19,5 @@ snow = "0.9"
 [dev-dependencies]
 # examples/gen_ico.rs only (PNG compression for the 256 px icon image)
 miniz_oxide = "0.8"
-# examples/fake_pc.rs only (a blocking WebSocket client, so the fake PC runs on macOS / Linux too)
+# examples/fake_pc.rs and fake_tv.rs only (blocking WebSockets, so the fakes run on macOS / Linux too)
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

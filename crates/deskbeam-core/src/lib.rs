@@ -9,6 +9,7 @@ pub mod config;
 pub mod cursor;
 pub mod endpoint;
 pub mod frames;
+pub mod hotkey;
 pub mod icon;
 pub mod keymap;
 pub mod layout;

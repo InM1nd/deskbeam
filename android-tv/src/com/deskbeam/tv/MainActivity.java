@@ -30,7 +30,7 @@ public final class MainActivity extends Activity implements Link.Listener, Pcs.L
     private FrameLayout root;
     private SurfaceView surface;
     private LinearLayout panel, keys, actions;
-    private TextView title, hint, codeText, update, otherMac, addPc;
+    private TextView title, hint, codeText, update, otherMac, addPc, numbers;
     private final StringBuilder code = new StringBuilder();
     private AudioFocusRequest focus;
     private Radio radio;
@@ -54,6 +54,14 @@ public final class MainActivity extends Activity implements Link.Listener, Pcs.L
         surface = new SurfaceView(this);
         surface.getHolder().addCallback(this);
         root.addView(surface, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        numbers = new TextView(this);
+        numbers.setTextSize(14);
+        numbers.setTextColor(Color.WHITE);
+        numbers.setTypeface(Typeface.MONOSPACE);
+        numbers.setPadding(dp(10), dp(4), dp(10), dp(4));
+        numbers.setBackgroundColor(0xB0000000);
+        numbers.setVisibility(View.GONE);
+        root.addView(numbers, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START));
         root.addView(buildPanel(), new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).build();
@@ -157,12 +165,21 @@ public final class MainActivity extends Activity implements Link.Listener, Pcs.L
     }
 
     @Override
+    public void numbers(int fps, int height, double mbps, double decodeMs, double queueMs) {
+        runOnUiThread(() -> {
+            numbers.setVisibility(fps < 0 ? View.GONE : View.VISIBLE);
+            if (fps >= 0) numbers.setText(getString(R.string.numbers, fps, height, mbps, decodeMs, queueMs));
+        });
+    }
+
+    @Override
     public void streamEnded() {
         runOnUiThread(this::showPanel);
     }
 
     private void showPanel() {
         streaming = false;
+        numbers.setVisibility(View.GONE);
         panel.setVisibility(View.VISIBLE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getSystemService(AudioManager.class).abandonAudioFocusRequest(focus);

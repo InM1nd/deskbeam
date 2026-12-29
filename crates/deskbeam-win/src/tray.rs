@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
+use crate::lang::{t, tf};
 use crate::tv;
 use crate::ui::WM_TRAY;
 
@@ -147,38 +148,38 @@ impl Drop for Tray {
 /// Shows the context menu at the cursor and returns the chosen command (0 = dismissed). Modal: call it
 /// outside every state borrow. `hosting`: a Mac controls this PC, offer to stop that first. `tv`: the state and whether
 /// the sound goes along, once a TV is paired.
-pub fn show_menu(hwnd: HWND, status: &str, fill: bool, hosting: bool, tv: Option<(&tv::State, bool)>) -> u32 {
+pub fn show_menu(hwnd: HWND, status: &str, fill: bool, hosting: bool, tv: Option<(&tv::State, bool)>, hotkey: &str) -> u32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, &HSTRING::from(status));
         if hosting {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_STOP_HOST as usize, &HSTRING::from("Stop remote session"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_STOP_HOST as usize, &HSTRING::from(t("Stop remote session", "Завершить доступ с Mac")));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let item = |id: u32, checked: bool, text: &str| {
             let _ = AppendMenuW(menu, if checked { MF_STRING | MF_CHECKED } else { MF_STRING }, id as usize, &HSTRING::from(text));
         };
         match tv {
-            None => item(CMD_TV_PAIR, false, "Share screen to a TV…"),
+            None => item(CMD_TV_PAIR, false, t("Show the screen on a TV…", "Показать экран на телевизоре…")),
             Some((state, sound)) => {
                 item(CMD_TV, false, &match state {
-                    tv::State::Off => "Share screen to TV\tCtrl+Alt+T".to_string(),
-                    tv::State::Waiting(name) => format!("Cancel: waiting for {name}…\tCtrl+Alt+T"),
-                    tv::State::Sharing(name) => format!("Stop sharing to {name}\tCtrl+Alt+T"),
+                    tv::State::Off => format!("{}\t{hotkey}", t("Show the screen on the TV", "Показать экран на телевизоре")),
+                    tv::State::Waiting(name) => tf!("Cancel: waiting for {name}…\t{hotkey}", "Отменить: жду {name}…\t{hotkey}"),
+                    tv::State::Sharing(name) => tf!("Stop showing on {name}\t{hotkey}", "Остановить показ на {name}\t{hotkey}"),
                 });
-                item(CMD_TV_SOUND, sound, "Sound on the TV");
-                item(CMD_TV_PAIR, false, "Pair another TV…");
+                item(CMD_TV_SOUND, sound, t("Sound on the TV", "Звук на телевизоре"));
+                item(CMD_TV_PAIR, false, t("Connect another TV…", "Подключить другой телевизор…"));
             }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_PAIR as usize, &HSTRING::from("Pair with Mac…"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, &HSTRING::from("Settings…"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PAIR as usize, &HSTRING::from(t("Connect a Mac…", "Подключить Mac…")));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, &HSTRING::from(t("Open DeskBeam", "Открыть DeskBeam")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let fill_flags = if fill { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, fill_flags, CMD_FILL as usize, &HSTRING::from("Fit / Fill: Fill (Ctrl+Alt+F)"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATES as usize, &HSTRING::from("Check for Updates…"));
+        let _ = AppendMenuW(menu, fill_flags, CMD_FILL as usize, &HSTRING::from(t("Mac picture without black bars\tCtrl+Alt+F", "Экран Mac без чёрных полос\tCtrl+Alt+F")));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATES as usize, &HSTRING::from(t("Check for updates…", "Проверить обновления…")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, &HSTRING::from("Quit DeskBeam"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, &HSTRING::from(t("Quit DeskBeam", "Закрыть DeskBeam")));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

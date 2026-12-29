@@ -213,26 +213,26 @@ unsafe fn video_type(subtype: GUID, w: u32, h: u32, fps: u32) -> Result<IMFMedia
 
 impl Encoder {
     /// The first hardware encoder of the device's adapter that takes `codec` at this size and rate.
-    /// `sink` receives every access unit. `fast`: sooner rather than finer.
+    /// `sink` receives every access unit. `fast`: sooner rather than finer. `bitrate`: None = by size and rate.
     #[allow(clippy::too_many_arguments)]
-    pub fn open(codec: Codec, dev: &Device, luid: LUID, width: u32, height: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
+    pub fn open(codec: Codec, dev: &Device, luid: LUID, width: u32, height: u32, fps: u32, bitrate: Option<u32>, fast: bool, sink: Sink) -> Result<Encoder> {
         let hw = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-        Encoder::first(hw, Some(luid), true, codec, dev, width, height, fps, fast, sink)
+        Encoder::first(hw, Some(luid), true, codec, dev, width, height, fps, bitrate, fast, sink)
     }
 
     /// Microsoft's software H.264 encoder (fed CPU copies of the NV12 surfaces of `dev`): the last resort.
-    pub fn open_software(dev: &Device, width: u32, height: u32, fps: u32, sink: Sink) -> Result<Encoder> {
+    pub fn open_software(dev: &Device, width: u32, height: u32, fps: u32, bitrate: Option<u32>, sink: Sink) -> Result<Encoder> {
         let sw = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-        Encoder::first(sw, None, false, Codec::H264, dev, width, height, fps, false, sink)
+        Encoder::first(sw, None, false, Codec::H264, dev, width, height, fps, bitrate, false, sink)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn first(flags: MFT_ENUM_FLAG, luid: Option<LUID>, hardware: bool, codec: Codec, dev: &Device, w: u32, h: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
+    fn first(flags: MFT_ENUM_FLAG, luid: Option<LUID>, hardware: bool, codec: Codec, dev: &Device, w: u32, h: u32, fps: u32, bitrate: Option<u32>, fast: bool, sink: Sink) -> Result<Encoder> {
         let mut last: windows::core::Error = windows::core::Error::new(E_FAIL, "no encoder installed");
         unsafe {
             for a in activates(MFT_CATEGORY_VIDEO_ENCODER, flags, codec, luid) {
                 let name = friendly_name(&a);
-                match Encoder::setup(&a, codec, dev, hardware, w, h, fps, fast, sink.clone()) {
+                match Encoder::setup(&a, codec, dev, hardware, w, h, fps, bitrate, fast, sink.clone()) {
                     Ok(mut e) => {
                         e.name = name;
                         return Ok(e);
@@ -250,7 +250,7 @@ impl Encoder {
 
     /// `hardware`: an async MFT fed D3D11 textures; otherwise a sync MFT fed CPU copies made on `dev`.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn setup(a: &IMFActivate, codec: Codec, dev: &Device, hardware: bool, w: u32, h: u32, fps: u32, fast: bool, sink: Sink) -> Result<Encoder> {
+    unsafe fn setup(a: &IMFActivate, codec: Codec, dev: &Device, hardware: bool, w: u32, h: u32, fps: u32, bitrate: Option<u32>, fast: bool, sink: Sink) -> Result<Encoder> {
         let mft: IMFTransform = a.ActivateObject()?;
         let attrs = mft.GetAttributes()?;
         let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
@@ -268,7 +268,7 @@ impl Encoder {
             mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev.manager.as_raw() as usize)?;
         }
 
-        let bitrate = pc::bitrate(codec, w, h, fps);
+        let bitrate = bitrate.unwrap_or_else(|| pc::bitrate(codec, w, h, fps));
         let codec_api = mft.cast::<ICodecAPI>().ok();
         if let Some(api) = &codec_api {
             set_api(api, &CODECAPI_AVLowLatencyMode, VARIANT::from(true));

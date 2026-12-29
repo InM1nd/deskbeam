@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use deskbeam_core::config::Picture;
 use deskbeam_core::cursor;
 use deskbeam_core::frames;
 use deskbeam_core::layout::Rect;
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::capture::{self, Converter, Device, Duplication, Next, Output, Pointer, WithPointer};
 use super::encode::{Encoded, Encoder, Sink};
+use super::Watch;
 use crate::storage::log;
 
 /// Why a session could not start or had to end (`pc_error.reason`, Protocol §6.1).
@@ -82,7 +84,7 @@ struct Pipeline {
 }
 
 /// Device on the output's adapter, duplication, converter and the first encoder the Mac can decode.
-fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, tv: bool, sink: &Sink) -> Result<Pipeline, Failure> {
+fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, tv: Option<Picture>, sink: &Sink) -> Result<Pipeline, Failure> {
     let list = capture::outputs().map_err(|e| Failure::new("capture_failed", format!("Listing displays failed: {e}")))?;
     let output = capture::pick(&list, want).ok_or_else(|| Failure::new("capture_failed", "No display is attached."))?.clone();
     let dev = capture::device_on(&output.adapter).map_err(|e| Failure::new("capture_failed", format!("Direct3D 11 on {} failed: {e}", output.adapter_name)))?;
@@ -93,15 +95,20 @@ fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, tv: bool, sin
             Failure::new("capture_failed", format!("Desktop Duplication of {} failed: {e}", output.id))
         }
     })?;
-    let (w, h) = pc::encode_size(output.rect.width().max(2) as u32, output.rect.height().max(2) as u32, start.max_size);
+    let max_size = match tv {
+        Some(p) => start.max_size.map(|(w, h)| (w.min(p.height * 16 / 9), h.min(p.height))),
+        None => start.max_size,
+    };
+    let (w, h) = pc::encode_size(output.rect.width().max(2) as u32, output.rect.height().max(2) as u32, max_size);
     let fps = start.fps.min(capture::refresh_hz(&output.id)).max(1);
     let conversion = |e| Failure::new("capture_failed", format!("Colour conversion failed: {e}"));
-    let pointer = if tv { Some(WithPointer::new(&dev, &dupl).map_err(conversion)?) } else { None };
+    let pointer = if tv.is_some() { Some(WithPointer::new(&dev, &dupl).map_err(conversion)?) } else { None };
     let conv = Converter::new(&dev, &dupl, pointer.as_ref(), w, h, fps).map_err(conversion)?;
 
+    let (bitrate, fast) = (tv.map(|p| p.mbps * 1_000_000), tv.is_some_and(|p| !p.fine));
     let mut enc = None;
     for &codec in &start.codecs {
-        match Encoder::open(codec, &dev, output.luid, w, h, fps, tv, sink.clone()) {
+        match Encoder::open(codec, &dev, output.luid, w, h, fps, bitrate, fast, sink.clone()) {
             Ok(e) => {
                 enc = Some(e);
                 break;
@@ -110,7 +117,7 @@ fn open(want: Option<&str>, start: &PcStart, secure_desktop: bool, tv: bool, sin
         }
     }
     if enc.is_none() && start.codecs.contains(&Codec::H264) {
-        enc = Encoder::open_software(&dev, w, h, fps, sink.clone()).inspect_err(|e| log(&format!("host: software H.264 failed: {e}"))).ok();
+        enc = Encoder::open_software(&dev, w, h, fps, bitrate, sink.clone()).inspect_err(|e| log(&format!("host: software H.264 failed: {e}"))).ok();
     }
     let enc = enc.ok_or_else(|| Failure::new("no_encoder", format!("No working encoder for {:?} on {}.", start.codecs, output.adapter_name)))?;
     log(&format!("host: {} {w}x{h}@{fps} {} on {} ({}, {} kbit/s)", output.id, enc.codec.as_str(), output.adapter_name, enc.name, enc.bitrate / 1000));
@@ -181,7 +188,7 @@ fn micros(epoch: Instant) -> u64 {
 /// Runs until `cmds` is disconnected, the writer is gone, or the session fails (then `Out::Failed` is the last
 /// message).
 #[allow(clippy::too_many_arguments)]
-pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
+pub fn run(start: PcStart, secure_desktop: bool, watch: Option<Arc<Watch>>, cmds: Receiver<Cmd>, out: UnboundedSender<Out>, shared: Arc<Shared>, epoch: Instant) {
     // Frames encoded so far (also the next sequence number).
     let seq = Arc::new(AtomicU32::new(0));
     let sink: Sink = {
@@ -194,6 +201,7 @@ pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, 
             }
         })
     };
+    let tv = watch.is_some();
     let mut want = start.monitor.clone();
     let mut sent_config: Option<PcConfig> = None;
     let mut cursor = Cursor::default();
@@ -213,7 +221,11 @@ pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, 
                 return;
             }
         }
-        let mut p = match open(want.as_deref(), &start, secure_desktop, tv, &sink) {
+        let choice = watch.as_ref().map(|w| w.choice.lock().unwrap().clone());
+        if let Some(c) = &choice {
+            want = c.monitor.clone();
+        }
+        let mut p = match open(want.as_deref(), &start, secure_desktop, choice.as_ref().map(|c| c.picture), &sink) {
             Ok(p) => p,
             Err(f) => {
                 // At the start there is no session yet: report right away. Later the desktop may come back (the
@@ -235,6 +247,9 @@ pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, 
         let (opened, first_seq) = (Instant::now(), seq.load(Ordering::Relaxed));
         let mut pictured = false;
         *shared.monitor.lock().unwrap() = p.output.rect;
+        if let Some(w) = &watch {
+            *w.size.lock().unwrap() = (p.config.width, p.config.height);
+        }
         if sent_config.as_ref() != Some(&p.config) {
             if out.send(Out::Config(p.config.to_json())).is_err() {
                 return;
@@ -266,6 +281,9 @@ pub fn run(start: PcStart, secure_desktop: bool, tv: bool, cmds: Receiver<Cmd>, 
             }
             if out.is_closed() {
                 return;
+            }
+            if watch.as_ref().is_some_and(|w| Some(&*w.choice.lock().unwrap()) != choice.as_ref()) {
+                continue 'rebuild; // another screen, size or bitrate was picked
             }
             if p.enc.failed() {
                 log("host: encoder failed, rebuilding");

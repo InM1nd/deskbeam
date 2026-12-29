@@ -24,6 +24,7 @@ use tokio::time::{interval_at, sleep, sleep_until, timeout, Instant, MissedTickB
 
 use crate::display;
 use crate::host;
+use crate::lang::{t, tf};
 use crate::secure_ws::{connect_secure, ConnectError, Key, SecureRx, SecureTx};
 use crate::storage::{log, Store};
 use crate::ui::{self, Status, StreamInfo, UiEvent};
@@ -315,15 +316,21 @@ pub fn start(rt: &tokio::runtime::Runtime, store: Arc<Store>, disc: Arc<Discover
     tx
 }
 
-fn pairing_failure(reason: &str, name: &str) -> String {
-    match reason {
-        "bad_key" => format!("Wrong or expired code. Check the code shown on {name} and try again."),
-        "pairing_inactive" => format!("Pairing is not active on {name}. Start pairing in Cyclop, then enter the code it shows."),
-        r => format!("{name} refused pairing ({r})."),
-    }
+fn connected_to(name: &str) -> String {
+    tf!("Connected to {name}", "{name} подключён")
 }
 
-const UPDATE_CYCLOP: &str = "Update Cyclop on your Mac: this DeskBeam needs protocol v3.";
+fn streaming_from(name: &str) -> String {
+    tf!("Streaming from {name}", "Экран {name} на этом ПК")
+}
+
+fn pairing_failure(reason: &str, name: &str) -> String {
+    match reason {
+        "bad_key" => tf!("Wrong or expired code. Check the code shown on {name} and try again.", "Код не подошёл или устарел. Сверьте его с {name} и попробуйте ещё раз."),
+        "pairing_inactive" => tf!("Pairing is not active on {name}. Start pairing in Cyclop, then enter the code it shows.", "{name} не ждёт код. Нажмите «Связать» в Cyclop и введите код оттуда."),
+        r => tf!("{name} refused pairing ({r}).", "{name} отказал в подключении ({r})."),
+    }
+}
 
 impl Control {
     fn set_status(&mut self, status: Status, text: String) {
@@ -352,7 +359,8 @@ impl Control {
             if let Some(p) = &self.pair {
                 if Instant::now() >= p.deadline {
                     let why = self.last_error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
-                    let msg = format!("Could not reach DeskBeam on {}:{}{why}.", format_host(&p.host), p.port);
+                    let (host, port) = (format_host(&p.host), p.port);
+                    let msg = tf!("Could not reach DeskBeam on {host}:{port}{why}.", "DeskBeam по адресу {host}:{port} не отвечает{why}.");
                     self.finish_pair(false, msg);
                 }
             }
@@ -361,7 +369,7 @@ impl Control {
                 Some(f) => vec![f],
                 None => {
                     if !matches!(self.status, Status::PairingRequired | Status::Outdated) {
-                        self.set_status(Status::Searching, "Searching for your Mac…".into());
+                        self.set_status(Status::Searching, t("Searching for your Mac…", "Ищу Mac…").into());
                     }
                     let candidates = self.disc.candidates(&self.store.get());
                     self.pick_targets(candidates)
@@ -422,9 +430,9 @@ impl Control {
             if let Some(u) = unpaired {
                 let name = u.name.clone().unwrap_or_else(|| u.host.clone());
                 if u.outdated {
-                    self.set_status(Status::Outdated, format!("Update Cyclop on {name} to pair with this PC"));
+                    self.set_status(Status::Outdated, tf!("Update Cyclop on {name} to pair with this PC", "Обновите Cyclop на {name}"));
                 } else {
-                    self.set_status(Status::PairingRequired, format!("{name} found — pairing required"));
+                    self.set_status(Status::PairingRequired, tf!("{name} found — pairing required", "Найден {name}: нужен код"));
                     let notify = self.prompted.insert(u.device_id.clone().unwrap_or_else(|| u.key()));
                     ui::post(UiEvent::PairingRequired { name, endpoint: u, notify });
                 }
@@ -438,7 +446,7 @@ impl Control {
         match cmd {
             NetCmd::Pair { host, port, code } => {
                 let Some(code) = secure::normalize_code(&code) else {
-                    ui::post(UiEvent::PairResult { ok: false, message: "Enter the 12-character code shown on your Mac.".into() });
+                    ui::post(UiEvent::PairResult { ok: false, message: t("Enter the 12-character code shown on your Mac.", "Введите 12 знаков кода с Mac.").into() });
                     return;
                 };
                 let target = Endpoint::new(&host, port, Source::Pair);
@@ -461,16 +469,17 @@ impl Control {
         match err {
             ConnectError::Io(e) | ConnectError::Protocol(e) => {
                 if pairing {
-                    self.finish_pair(false, format!("Could not reach DeskBeam on {}:{} ({e}).", format_host(&target.host), target.port));
+                    let (host, port) = (format_host(&target.host), target.port);
+                    self.finish_pair(false, tf!("Could not reach DeskBeam on {host}:{port} ({e}).", "DeskBeam по адресу {host}:{port} не отвечает ({e})."));
                 }
                 self.last_error = Some(e);
             }
             ConnectError::OldMac => {
                 log(&format!("network: {} does not speak protocol v3", target.label()));
                 if pairing {
-                    self.finish_pair(false, UPDATE_CYCLOP.into());
+                    self.finish_pair(false, t("Update Cyclop on your Mac: this DeskBeam needs protocol v3.", "Обновите Cyclop на Mac: эта версия DeskBeam с ним не работает.").into());
                 }
-                self.set_status(Status::Outdated, format!("Update Cyclop on {name} — it does not speak DeskBeam protocol v3"));
+                self.set_status(Status::Outdated, tf!("Update Cyclop on {name}", "Обновите Cyclop на {name}"));
                 self.last_error = Some("old Cyclop".into());
             }
             ConnectError::NotPaired(welcome) => self.enter_pairing_required(target, &welcome),
@@ -491,7 +500,8 @@ impl Control {
 
     /// One control connection until it closes. None = app exiting, Some(true) = was authenticated.
     async fn session(&mut self, target: Endpoint) -> Option<bool> {
-        self.set_status(Status::Connecting, format!("Connecting to {}…", target.label()));
+        let label = target.label();
+        self.set_status(Status::Connecting, tf!("Connecting to {label}…", "Подключаюсь к {label}…"));
         let host = fastest_host(&target).await;
         let cfg = self.store.get();
         let pair_code = self.pair.as_ref().filter(|p| target.same(&p.host, p.port)).map(|p| p.code.clone());
@@ -610,9 +620,9 @@ impl Control {
 
         if self.pair_targets(&s.target) {
             let msg = if self.last_error.as_deref() == Some("timed out") {
-                "The Mac did not answer. Please try again.".to_string()
+                t("The Mac did not answer. Please try again.", "Mac не ответил. Попробуйте ещё раз.").to_string()
             } else {
-                "Connection to the Mac was lost.".to_string()
+                t("Connection to the Mac was lost.", "Связь с Mac прервалась.").to_string()
             };
             self.finish_pair(false, msg);
         }
@@ -623,7 +633,7 @@ impl Control {
             return None;
         }
         if s.authed {
-            self.set_status(Status::Searching, "Connection lost — reconnecting…".into());
+            self.set_status(Status::Searching, t("Connection lost — reconnecting…", "Связь прервалась, подключаюсь снова…").into());
         }
         Some(s.authed)
     }
@@ -635,7 +645,7 @@ impl Control {
                 let same_mac = m.device_id.as_deref().is_none_or(|id| id.eq_ignore_ascii_case(&s.device_id));
                 let secret = m.shared_secret.as_deref().map(str::to_ascii_lowercase);
                 let Some((secret, psk)) = secret.and_then(|x| secure::secret_psk(&x).map(|p| (x, p))).filter(|_| same_mac) else {
-                    self.finish_pair(false, "The Mac sent an invalid pairing response.".into());
+                    self.finish_pair(false, t("The Mac sent an invalid pairing response.", "Mac прислал неверный ответ.").into());
                     return Err("invalid pair_ok".into());
                 };
                 let name = m.device_name.as_deref().filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| s.device_name.clone());
@@ -643,7 +653,7 @@ impl Control {
                 s.psk = Some(psk);
                 self.mark_authenticated(s, Some(&name)); // pair_ok authenticates this connection
                 self.prompted.remove(&s.device_id);
-                self.finish_pair(true, format!("Paired with {name}."));
+                self.finish_pair(true, tf!("Paired with {name}.", "{name} подключён."));
             }
             "pong" => s.last_pong = Instant::now(),
             "stream_start" => {
@@ -664,7 +674,7 @@ impl Control {
                     control: m.control.unwrap_or(false),
                 };
                 s.streaming = true;
-                self.set_status(Status::Streaming, format!("Streaming from {}", s.device_name));
+                self.set_status(Status::Streaming, streaming_from(&s.device_name));
                 ui::post(UiEvent::StreamStarted(info));
             }
             "stream_options" => {
@@ -683,7 +693,7 @@ impl Control {
                     ui::post(UiEvent::StreamStopped);
                 }
                 if s.authed {
-                    self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
+                    self.set_status(Status::Connected, connected_to(&s.device_name));
                 }
             }
             _ => {}
@@ -702,7 +712,7 @@ impl Control {
                     end_host(old).await; // the Mac starts over: the new pc_start replaces the old session
                 }
                 if !self.store.get().allow_open_pc {
-                    let msg = "Open PC is turned off in DeskBeam on this PC (Settings → Allow paired Macs to open this PC).";
+                    let msg = "Open PC is turned off in DeskBeam on this PC (double-click its icon → Mac → Access to this computer).";
                     return tx.send_json(&protocol::pc_error(&start.session_token, "disabled", msg)).await;
                 }
                 log(&format!("network: pc_start from {} ({:?} up to {} fps, monitor {:?})", s.device_name, start.codecs, start.fps, start.monitor));
@@ -714,12 +724,16 @@ impl Control {
                     audio: Arc::new(AtomicBool::new(start.audio)),
                     start,
                     secure_desktop: false,
-                    tv: false,
+                    mute: Arc::new(AtomicBool::new(false)),
+                    tv: None,
                 };
                 let (stop, stop_rx) = oneshot::channel();
                 let done = tokio::spawn(host::run(params, stop_rx));
                 *hosting = Some(Hosting { token, stop: Some(stop), done, notify_mac: true });
-                self.set_status(Status::Hosting, format!("{} is controlling this PC", s.device_name));
+                self.set_status(Status::Hosting, {
+                    let name = &s.device_name;
+                    tf!("{name} is controlling this PC", "{name} управляет этим компьютером")
+                });
             }
             "pc_stop" | "pc_error" => {
                 if let Some(h) = hosting.as_mut() {
@@ -740,9 +754,9 @@ impl Control {
 
     fn host_ended(&mut self, s: &Session) {
         if s.streaming {
-            self.set_status(Status::Streaming, format!("Streaming from {}", s.device_name));
+            self.set_status(Status::Streaming, streaming_from(&s.device_name));
         } else {
-            self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
+            self.set_status(Status::Connected, connected_to(&s.device_name));
         }
     }
 
@@ -750,9 +764,9 @@ impl Control {
         self.needs_pairing.insert(target.key());
         let name = welcome.device_name.clone();
         let text = if welcome.pairing_active {
-            format!("Enter the pairing code shown on {name}")
+            tf!("Enter the pairing code shown on {name}", "Введите код, который показывает {name}")
         } else {
-            format!("Pairing required — start pairing on {name}")
+            tf!("Pairing required — start pairing on {name}", "Нужен код: нажмите «Связать» в Cyclop на {name}")
         };
         self.set_status(Status::PairingRequired, text);
         let mut endpoint = target.clone();
@@ -773,14 +787,15 @@ impl Control {
         self.last_error = None;
         self.store.update_last_endpoint(&s.device_id, Some(&s.device_name), &s.target.host, s.target.port);
         self.needs_pairing.remove(&s.target.key());
-        self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
+        self.set_status(Status::Connected, connected_to(&s.device_name));
     }
 
     async fn session_cmd(&mut self, cmd: NetCmd, s: &mut Session, tx: &mut SecureTx, hosting: &mut Option<Hosting>) -> Flow {
         match cmd {
             NetCmd::Pair { host, port, code } => {
                 if s.target.same(&host, port) && s.authed && !s.pairing {
-                    ui::post(UiEvent::PairResult { ok: true, message: format!("Already paired with {}.", s.device_name) });
+                    let name = &s.device_name;
+                    ui::post(UiEvent::PairResult { ok: true, message: tf!("Already paired with {name}.", "{name} уже подключён.") });
                     return Flow::Continue;
                 }
                 // The code is part of the Noise handshake: pairing always takes a new connection.
@@ -794,7 +809,7 @@ impl Control {
             NetCmd::ViewerClosed => {
                 if s.streaming {
                     s.streaming = false;
-                    self.set_status(Status::Connected, format!("Connected to {}", s.device_name));
+                    self.set_status(Status::Connected, connected_to(&s.device_name));
                 }
                 if s.authed && tx.send_json(&protocol::viewer_closed()).await.is_err() {
                     return Flow::Exit;

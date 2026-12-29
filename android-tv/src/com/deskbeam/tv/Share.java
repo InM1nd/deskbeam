@@ -48,7 +48,7 @@ final class Share {
             } catch (IOException e) {
                 conn.close();
             }
-        }));
+        }), screen::numbers);
         try {
             while (!over) {
                 conn.read();

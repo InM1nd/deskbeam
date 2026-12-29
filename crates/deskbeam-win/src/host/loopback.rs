@@ -9,15 +9,16 @@ use std::time::{Duration, Instant};
 
 use deskbeam_core::frames::{self, FORMAT_I16LE};
 use deskbeam_core::pcm::{SampleFormat, ToStereo48k};
-use windows::core::{Result, PWSTR};
+use windows::core::{Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 
-use crate::storage::log;
+use crate::storage::{data_dir, log};
 
 /// 10 ms at 48 kHz, stereo.
 const PACKET_SAMPLES: usize = 480 * 2;
@@ -76,6 +77,48 @@ pub fn mix_format() -> Result<MixFormat> {
     }
 }
 
+/// The output device is muted; loopback still hears what is played. Ends with this value, or at DeskBeam's next start
+/// if it does not live to do it: a PC that stays silent for no visible reason is worse than an echo.
+struct Silent(IAudioEndpointVolume);
+
+fn marker() -> std::path::PathBuf {
+    data_dir().join("muted.txt")
+}
+
+impl Silent {
+    /// None when the user had muted it already: that is not ours to end.
+    unsafe fn new(device: &IMMDevice, id: &str) -> Option<Silent> {
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+        if volume.GetMute().ok()?.as_bool() {
+            return None;
+        }
+        std::fs::write(marker(), id).ok()?;
+        volume.SetMute(true, std::ptr::null()).ok()?;
+        Some(Silent(volume))
+    }
+}
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        if unsafe { self.0.SetMute(false, std::ptr::null()) }.is_ok() {
+            let _ = std::fs::remove_file(marker());
+        }
+    }
+}
+
+/// Ends a silence that a crash left behind.
+pub fn unmute_leftover() {
+    let Ok(id) = std::fs::read_to_string(marker()) else { return };
+    let done = unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .and_then(|e| e.GetDevice(&HSTRING::from(id)))
+            .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+            .and_then(|v| v.SetMute(false, std::ptr::null()))
+    };
+    log(&format!("app: sound was still off from a share: {done:?}"));
+    let _ = std::fs::remove_file(marker());
+}
+
 pub struct Loopback {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -83,8 +126,8 @@ pub struct Loopback {
 
 impl Loopback {
     /// `sink` gets complete §3 audio frames (header + PCM); `epoch` is the session's timestamp origin.
-    /// `on`: may change at any time.
-    pub fn spawn(on: Arc<AtomicBool>, epoch: Instant, sink: impl Fn(Vec<u8>) + Send + 'static) -> Loopback {
+    /// `on`, and `mute` (silence on the PC itself meanwhile): may change at any time.
+    pub fn spawn(on: Arc<AtomicBool>, mute: Arc<AtomicBool>, epoch: Instant, sink: impl Fn(Vec<u8>) + Send + 'static) -> Loopback {
         let stop = Arc::new(AtomicBool::new(false));
         let (o, s) = (on, stop.clone());
         let thread = std::thread::Builder::new()
@@ -96,7 +139,7 @@ impl Loopback {
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    if let Err(e) = capture(&o, &s, epoch, &sink) {
+                    if let Err(e) = capture(&o, &mute, &s, epoch, &sink) {
                         log(&format!("host: loopback: {e}"));
                         std::thread::sleep(Duration::from_secs(1));
                     }
@@ -118,7 +161,7 @@ impl Drop for Loopback {
 }
 
 /// Captures until audio is switched off, the session stops, or the default device changes (Ok) or fails (Err).
-unsafe fn capture(on: &AtomicBool, stop: &AtomicBool, epoch: Instant, sink: &dyn Fn(Vec<u8>)) -> Result<()> {
+unsafe fn capture(on: &AtomicBool, mute: &AtomicBool, stop: &AtomicBool, epoch: Instant, sink: &dyn Fn(Vec<u8>)) -> Result<()> {
     let (device, id) = default_device()?;
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let p = client.GetMixFormat()?;
@@ -135,9 +178,14 @@ unsafe fn capture(on: &AtomicBool, stop: &AtomicBool, epoch: Instant, sink: &dyn
 
     let mut pcm: Vec<i16> = Vec::with_capacity(PACKET_SAMPLES * 4);
     let mut checked = Instant::now();
+    let (mut silent, mut wanted) = (None, false);
     let result = (|| -> Result<()> {
         while on.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
+            if mute.load(Ordering::Relaxed) != wanted {
+                wanted = !wanted;
+                silent = if wanted { Silent::new(&device, &id) } else { None };
+            }
             while cap.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
@@ -166,6 +214,7 @@ unsafe fn capture(on: &AtomicBool, stop: &AtomicBool, epoch: Instant, sink: &dyn
         }
         Ok(())
     })();
+    drop(silent);
     let _ = client.Stop();
     result
 }

@@ -12,9 +12,13 @@ mod dialogs;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod form;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod hud;
+#[cfg(windows)]
+mod lang;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]

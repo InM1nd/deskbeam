@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use deskbeam_core::endpoint::Endpoint;
+use deskbeam_core::hotkey::Hotkey;
 use deskbeam_core::icon::TrayState;
 use deskbeam_core::protocol::{SERVICE_TYPE, TV_SERVICE_TYPE};
 use tokio::sync::mpsc::UnboundedSender;
@@ -13,7 +14,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,11 +23,13 @@ use crate::storage::{self, Store};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Status, UiEvent, WM_APP_EVENT, WM_TRAY};
 use crate::updater::{self, UpdateInfo};
-use crate::{clipboard, dialogs, display, tv, video, viewer};
+use crate::dialogs::{Peer, Update};
+use crate::lang::{self, t, tf};
+use crate::{clipboard, dialogs, display, host, tv, video, viewer};
 
 const CLASS: PCWSTR = w!("DeskBeamApp");
 const UPDATE_TIMER: usize = 1;
-/// Ctrl+Alt+T: a game in full screen leaves no way to the tray.
+/// Ctrl+Alt+T or what the user picked: a game in full screen leaves no way to the tray.
 const TV_HOTKEY: i32 = 1;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -50,9 +53,21 @@ struct App {
     status_text: String,
     pending_pair: Option<Endpoint>,
     balloon_action: Option<BalloonAction>,
-    update_busy: bool,
-    /// Decoders this PC advertises, for the Settings status card ("HEVC · H.264").
-    codecs: String,
+    update: Update,
+    tv_live: Option<tv::Live>,
+    hotkey_taken: bool,
+}
+
+/// Makes `keys` start and stop sharing, in place of whatever did.
+fn register_hotkey(hwnd: HWND, keys: Hotkey) -> bool {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, TV_HOTKEY);
+        let done = RegisterHotKey(hwnd, TV_HOTKEY, HOT_KEY_MODIFIERS(keys.mods()) | MOD_NOREPEAT, keys.vk());
+        if let Err(e) = &done {
+            storage::log(&format!("app: {keys} is taken: {e}"));
+        }
+        done.is_ok()
+    }
 }
 
 thread_local! {
@@ -90,11 +105,14 @@ pub fn run() {
     };
     ui::set_app_hwnd(hwnd);
     storage::log(&format!("DeskBeam {} starting", crate::VERSION));
+    std::panic::set_hook(Box::new(|p| storage::log(&format!("crash: {p}")))); // no console would show it
 
     let store = Store::load();
+    lang::set(&store.get().language);
+    ui::dark_menus();
+    host::loopback::unmute_leftover();
     storage::refresh_autostart();
     let codecs = video::probe_codecs();
-    let codecs_label = codecs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" · ");
     clipboard::listen(hwnd);
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(rt) => rt,
@@ -107,16 +125,12 @@ pub fn run() {
     let tvs = Discovery::start(TV_SERVICE_TYPE, UiEvent::TvsDiscovered);
     let net = network::start(&rt, store.clone(), disc.clone(), codecs);
     let tv = tv::start(&rt, store.clone(), tvs.clone());
-    unsafe {
-        if let Err(e) = RegisterHotKey(hwnd, TV_HOTKEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'T' as u32) {
-            storage::log(&format!("app: Ctrl+Alt+T is taken: {e}"));
-        }
-    }
+    let hotkey_taken = !register_hotkey(hwnd, store.get().tv_hotkey.parse().unwrap_or_default());
     let tray = Tray::new(hwnd);
 
     let cfg = store.get();
     if cfg.paired_macs.is_empty() && cfg.paired_tvs.is_empty() {
-        ui::post(UiEvent::OpenPairDialog); // first run: guide straight to pairing
+        ui::post(UiEvent::Menu(tray::CMD_SETTINGS)); // first run: the window says what to connect
     }
     if cfg.auto_update_check {
         unsafe {
@@ -134,11 +148,12 @@ pub fn run() {
             rt,
             tray,
             status: Status::Searching,
-            status_text: "Starting…".into(),
+            status_text: t("Starting…", "Запускаюсь…").into(),
             pending_pair: None,
             balloon_action: None,
-            update_busy: false,
-            codecs: codecs_label,
+            update: Update::Unknown,
+            tv_live: None,
+            hotkey_taken,
         })
     });
 
@@ -220,9 +235,19 @@ impl App {
         self.tray.balloon(title, text, false);
     }
 
-    fn open_settings(&mut self) {
-        dialogs::open_settings(self.store.clone(), self.status, &self.status_text, &self.codecs);
-        self.show_status();
+    fn view(&self) -> dialogs::View {
+        dialogs::View {
+            status: self.status,
+            tv: self.tv_state.clone(),
+            tvs_open: self.tvs.discovered().into_iter().filter_map(|e| e.device_id).collect(),
+            live: self.tv_live,
+            update: self.update.clone(),
+            hotkey_taken: self.hotkey_taken,
+        }
+    }
+
+    fn busy_updating(&self) -> bool {
+        matches!(self.update, Update::Checking | Update::Downloading)
     }
 
     /// Clipboard sync is on and a Mac is authenticated.
@@ -233,31 +258,32 @@ impl App {
     fn open_pair(&self) {
         let net = self.net.clone();
         let pair = move |host, port, code| drop(net.send(NetCmd::Pair { host, port, code }));
-        dialogs::open_pair(&dialogs::MAC, Box::new(pair), self.disc.discovered(), self.pending_pair.clone());
+        dialogs::open_pair(Peer::Mac, Box::new(pair), self.disc.discovered(), self.pending_pair.clone());
     }
 
     fn open_tv_pair(&self) {
         let tv = self.tv.clone();
         let pair = move |host, port, code| drop(tv.send(tv::Cmd::Pair { host, port, code }));
-        dialogs::open_pair(&dialogs::TV, Box::new(pair), self.tvs.discovered(), None);
+        dialogs::open_pair(Peer::Tv, Box::new(pair), self.tvs.discovered(), None);
     }
 
     /// The tray shows the TV while there is something to say about it, the Mac otherwise.
     fn show_status(&mut self) {
-        let (status, text, button) = match &self.tv_state {
-            tv::State::Off => (self.status, self.status_text.clone(), "Share to TV"),
-            tv::State::Waiting(name) => (self.status, format!("Open DeskBeam on {name}"), "Cancel"),
-            tv::State::Sharing(name) => (Status::Streaming, format!("Sharing the screen to {name}"), "Stop sharing"),
+        let (status, text) = match &self.tv_state {
+            tv::State::Off => (self.status, self.status_text.clone()),
+            tv::State::Waiting(name) => (self.status, tf!("Open DeskBeam on {name}", "Откройте DeskBeam на {name}")),
+            tv::State::Sharing(name) => (Status::Streaming, tf!("Showing the screen on {name}", "Экран показан на {name}")),
         };
         self.tray.update(tray_state(status), &text);
-        dialogs::settings_status(status, &text, button);
+        dialogs::refresh(self.view());
     }
 
     fn check_updates(&mut self, interactive: bool) {
-        if self.update_busy {
+        if self.busy_updating() {
             return;
         }
-        self.update_busy = true;
+        self.update = Update::Checking;
+        dialogs::refresh(self.view());
         self.rt.spawn(async move {
             let result = updater::check().await;
             ui::post(UiEvent::UpdateChecked { interactive, result });
@@ -275,7 +301,7 @@ impl App {
                 dialogs::pair_pending(&endpoint);
                 self.pending_pair = Some(endpoint);
                 if notify && !dialogs::pair_open() {
-                    self.balloon(&format!("Pair with {name}"), "Click here and enter the 12-character code shown on your Mac.", Some(BalloonAction::OpenPair));
+                    self.balloon(&tf!("Connect {name}", "Подключите {name}"), t("Click here and enter the 12-character code shown on your Mac.", "Нажмите здесь и введите 12 знаков кода с Mac."), Some(BalloonAction::OpenPair));
                 }
             }
             UiEvent::PairResult { ok, message } => {
@@ -283,27 +309,64 @@ impl App {
                     self.pending_pair = None;
                 }
                 dialogs::pair_result(ok, &message);
+                if ok {
+                    dialogs::rebuild();
+                }
             }
-            UiEvent::Discovered(list) => dialogs::pair_update_list(&dialogs::MAC, list),
-            UiEvent::TvsDiscovered(list) => dialogs::pair_update_list(&dialogs::TV, list),
+            UiEvent::Discovered(list) => dialogs::pair_update_list(Peer::Mac, list),
+            UiEvent::TvsDiscovered(list) => {
+                dialogs::pair_update_list(Peer::Tv, list);
+                dialogs::refresh(self.view());
+            }
             UiEvent::Tv(state) => {
                 // Nothing on this screen would tell that the TV has to be opened first.
                 if let (tv::State::Off, tv::State::Waiting(name)) = (&self.tv_state, &state) {
                     if !self.tvs.discovered().iter().any(|e| e.name.as_ref() == Some(name)) {
-                        self.balloon(&format!("Waiting for {name}"), "Open DeskBeam on the TV: sharing starts by itself.", None);
+                        self.balloon(&tf!("Waiting for {name}", "Жду {name}"), t("Open DeskBeam on the TV: the picture appears by itself.", "Откройте DeskBeam на телевизоре: показ начнётся сам."), None);
                     }
                 }
                 self.tv_state = state;
+                self.tv_live = None;
                 self.show_status();
             }
-            UiEvent::TvFailed(message) => self.balloon("Not sharing to the TV", &message, None),
+            UiEvent::TvFailed(message) => self.balloon(t("The TV shows nothing", "Показ не идёт"), &message, None),
             UiEvent::OpenTvPairDialog => {
                 self.open_tv_pair();
                 // Over a game the dialog may stay behind.
-                self.balloon("Pair with your TV", "On the TV open DeskBeam and choose Connect a PC, then enter its code here.", Some(BalloonAction::OpenTvPair));
+                self.balloon(t("Connect your TV", "Подключите телевизор"), t("On the TV open DeskBeam and choose Connect a PC, then enter its code here.", "Откройте DeskBeam на телевизоре, выберите «Подключить компьютер» и введите код здесь."), Some(BalloonAction::OpenTvPair));
             }
             UiEvent::ToggleTv => {
                 let _ = self.tv.send(tv::Cmd::Toggle);
+            }
+            UiEvent::TvLive(live) => {
+                if matches!(self.tv_state, tv::State::Sharing(_)) {
+                    self.tv_live = Some(live);
+                    dialogs::refresh(self.view());
+                }
+            }
+            UiEvent::TvSettings => {
+                let _ = self.tv.send(tv::Cmd::Settings);
+            }
+            UiEvent::ForgetTv(id) => {
+                let _ = self.tv.send(tv::Cmd::Forget(id));
+            }
+            UiEvent::DevicesChanged => {
+                self.show_status();
+                dialogs::rebuild();
+            }
+            UiEvent::HotkeyRecording => {
+                self.hotkey_taken = false;
+                unsafe {
+                    let _ = UnregisterHotKey(ui::app_hwnd(), TV_HOTKEY);
+                }
+            }
+            UiEvent::HotkeyPicked(keys) => {
+                let now = self.store.get().tv_hotkey.parse().unwrap_or_default();
+                match keys {
+                    Some(k) if register_hotkey(ui::app_hwnd(), k) => self.store.update(|c| c.tv_hotkey = k.to_string()),
+                    _ => self.hotkey_taken = !register_hotkey(ui::app_hwnd(), now) || keys.is_some(),
+                }
+                dialogs::refresh(self.view());
             }
             UiEvent::StreamStarted(info) => {
                 let cfg = self.store.get();
@@ -319,10 +382,11 @@ impl App {
             }
             UiEvent::Menu(cmd) => match cmd {
                 tray::CMD_PAIR => self.open_pair(),
-                tray::CMD_SETTINGS => self.open_settings(),
+                tray::CMD_SETTINGS => dialogs::open_main(self.store.clone(), self.view()),
                 tray::CMD_FILL => {
                     if !viewer::toggle_fill() {
                         self.store.update(|c| c.fill_mode = !c.fill_mode);
+                        dialogs::refresh(self.view());
                     }
                 }
                 tray::CMD_UPDATES => self.check_updates(true),
@@ -337,7 +401,8 @@ impl App {
                 tray::CMD_TV_SOUND => {
                     let on = !self.store.get().tv_sound;
                     self.store.update(|c| c.tv_sound = on);
-                    let _ = self.tv.send(tv::Cmd::Sound(on));
+                    let _ = self.tv.send(tv::Cmd::Settings);
+                    dialogs::refresh(self.view());
                 }
                 _ => {}
             },
@@ -345,7 +410,7 @@ impl App {
                 if viewer::is_open() {
                     viewer::bring_to_front();
                 } else {
-                    self.open_settings();
+                    dialogs::open_main(self.store.clone(), self.view());
                 }
             }
             UiEvent::BalloonClicked => match self.balloon_action.take() {
@@ -367,19 +432,24 @@ impl App {
             }
             UiEvent::CheckForUpdates { interactive } => self.check_updates(interactive),
             UiEvent::UpdateChecked { interactive, result } => {
-                self.update_busy = false;
+                self.update = match &result {
+                    Ok(None) => Update::Latest,
+                    Ok(Some(info)) => Update::Available(info.version.to_string()),
+                    Err(_) => Update::Unknown,
+                };
+                dialogs::refresh(self.view());
                 match result {
                     Err(e) => {
                         if interactive {
                             ui::defer(move || {
-                                ui::message_box(None, &format!("Could not check for updates:\n{e}"), MB_ICONWARNING | MB_OK);
+                                ui::message_box(None, &tf!("Could not check for updates:\n{e}", "Не удалось проверить обновления:\n{e}"), MB_ICONWARNING | MB_OK);
                             });
                         }
                     }
                     Ok(None) => {
-                        if interactive {
+                        if interactive && !dialogs::shows_updates() {
                             ui::defer(|| {
-                                ui::message_box(None, &format!("DeskBeam {} is up to date.", crate::VERSION), MB_ICONINFORMATION | MB_OK);
+                                ui::message_box(None, &format!("DeskBeam {}: {}", crate::VERSION, t("this is the latest version.", "установлена последняя версия.")), MB_ICONINFORMATION | MB_OK);
                             });
                         }
                     }
@@ -387,38 +457,43 @@ impl App {
                         if interactive {
                             prompt_install(info);
                         } else {
-                            let title = format!("DeskBeam {} is available", info.version);
-                            self.balloon(&title, "Click here to install the update.", Some(BalloonAction::InstallUpdate(info)));
+                            let v = &info.version;
+                            let title = tf!("DeskBeam {v} is available", "Вышел DeskBeam {v}");
+                            self.balloon(&title, t("Click here to install the update.", "Нажмите здесь, чтобы обновить."), Some(BalloonAction::InstallUpdate(info)));
                         }
                     }
                 }
             }
             UiEvent::InstallUpdate(info) => {
-                if self.update_busy {
+                if self.busy_updating() {
                     return;
                 }
-                self.update_busy = true;
-                self.tray.update(tray_state(self.status), &format!("Downloading DeskBeam {}…", info.version));
+                self.update = Update::Downloading;
+                dialogs::refresh(self.view());
+                let v = &info.version;
+                self.tray.update(tray_state(self.status), &tf!("Downloading DeskBeam {v}…", "Загружаю DeskBeam {v}…"));
                 self.rt.spawn(async move {
                     let result = updater::download(&info).await;
                     ui::post(UiEvent::UpdateDownloaded(result));
                 });
             }
             UiEvent::UpdateDownloaded(result) => {
-                self.update_busy = false;
+                self.update = Update::Unknown;
                 self.show_status();
                 match result.and_then(|path| updater::launch_swap(&path)) {
                     Ok(()) => quit(),
                     Err(e) => ui::defer(move || {
-                        ui::message_box(None, &format!("The update failed:\n{e}"), MB_ICONERROR | MB_OK);
+                        ui::message_box(None, &tf!("The update failed:\n{e}", "Не удалось обновить:\n{e}"), MB_ICONERROR | MB_OK);
                     }),
                 }
             }
-            UiEvent::OpenPairDialog => self.open_pair(),
-            UiEvent::ViewerPrefs { fill, muted } => self.store.update(|c| {
-                c.fill_mode = fill;
-                c.muted = muted;
-            }),
+            UiEvent::ViewerPrefs { fill, muted } => {
+                self.store.update(|c| {
+                    c.fill_mode = fill;
+                    c.muted = muted;
+                });
+                dialogs::refresh(self.view());
+            }
             UiEvent::ClipboardFromMac(text) => {
                 if self.clipboard_live() {
                     clipboard::apply_remote(ui::app_hwnd(), &text);
@@ -431,10 +506,10 @@ impl App {
 /// Yes/No prompt (modal, so it runs deferred outside the app borrow).
 fn prompt_install(info: UpdateInfo) {
     ui::defer(move || {
-        let text = format!(
-            "DeskBeam {} is available (you have {}).\n\nDownload and install it now? DeskBeam will restart.",
-            info.version,
-            crate::VERSION
+        let (new, old) = (&info.version, crate::VERSION);
+        let text = tf!(
+            "DeskBeam {new} is available (you have {old}).\n\nDownload and install it now? DeskBeam will restart.",
+            "Вышел DeskBeam {new} (сейчас {old}).\n\nЗагрузить и установить? DeskBeam перезапустится."
         );
         if ui::message_box(None, &text, MB_ICONINFORMATION | MB_YESNO) == IDYES {
             ui::post(UiEvent::InstallUpdate(info));
@@ -454,10 +529,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let state = with(|a| {
                         let cfg = a.store.get();
                         let tv = (!cfg.paired_tvs.is_empty()).then(|| (a.tv_state.clone(), cfg.tv_sound));
-                        (a.status_text.clone(), cfg.fill_mode, a.status == Status::Hosting, tv)
+                        (a.status_text.clone(), cfg.fill_mode, a.status == Status::Hosting, tv, cfg.tv_hotkey)
                     });
-                    if let Some((status, fill, hosting, tv)) = state {
-                        let cmd = tray::show_menu(hwnd, &status, fill, hosting, tv.as_ref().map(|(s, on)| (s, *on)));
+                    if let Some((status, fill, hosting, tv, hotkey)) = state {
+                        let cmd = tray::show_menu(hwnd, &status, fill, hosting, tv.as_ref().map(|(s, on)| (s, *on)), &hotkey);
                         if cmd != 0 {
                             ui::post(UiEvent::Menu(cmd));
                         }

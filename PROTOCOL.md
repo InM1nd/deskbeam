@@ -268,11 +268,14 @@ firewall rule. The TV listens only while its app is on screen.
 
 ### 7.2 A share
 
-1. PC → TV `{"type":"share_start","audio":true}`.
+1. PC → TV `{"type":"share_start","audio":true,"stats":false}`. `stats`: the TV shows frame rate, data rate and decoding
+   time over the picture. During the share `{"type":"share_options","stats":true}` changes it. Both are optional: a TV
+   that does not know them ignores them.
 2. TV → PC `pc_start` of section 6.1 with `maxWidth` and `maxHeight` added: the PC scales the picture down to fit, keeping
    its shape. Or `pc_error`.
 3. The PC opens `pc_video` and `pc_audio` to the TV and they run as in section 6, with these differences:
-   - The PC always shows its primary monitor. `monitor` is ignored, and so is any `input`.
+   - The PC decides what it shows: its primary monitor, or the one its user picked. `monitor` is ignored, and so is any
+     `input`. The size and the bitrate may change during a share, with a new `pc_config` where the size does.
    - The pointer is drawn into the picture and no `cursor` is sent.
    - The TV acknowledges **every** frame it shows with `frame_ack` (section 5.2). The PC keeps at
      most 3 frames unacknowledged and skips captures beyond that, so a bad moment of Wi-Fi costs frames, not delay. It

@@ -253,6 +253,10 @@ final class Pcs implements Conn.Gate {
                         break;
                     case "share_start":
                         mine = begin(conn, message.optBoolean("audio", true));
+                        screen.setStats(message.optBoolean("stats"));
+                        break;
+                    case "share_options":
+                        if (mine != null && !mine.over) screen.setStats(message.optBoolean("stats"));
                         break;
                     case "pc_stop":
                     case "pc_error":
@@ -283,9 +287,10 @@ final class Pcs implements Conn.Gate {
             shareClient = conn.clientId;
             shareToken = token;
         }
-        android.graphics.Point size = Link.size(context);
+        // The PC decides below this: its user picks the resolution there.
+        int height = Video.decodes4k() ? 2160 : 1440;
         conn.send(Json.of("type", "pc_start", "sessionToken", token, "wsPort", PORT, "codecs", new JSONArray().put("hevc").put("h264"),
-            "fps", 60, "audio", audio, "maxWidth", size.x, "maxHeight", size.y));
+            "fps", 60, "audio", audio, "maxWidth", height * 16 / 9, "maxHeight", height));
         return made;
     }
 

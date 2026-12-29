@@ -16,10 +16,11 @@
     <string name="other_mac">Другой Mac</string>
     <string name="add_pc">Подключить компьютер</string>
     <string name="pc_title">Подключение компьютера с Windows</string>
-    <string name="pc_hint">На компьютере откройте DeskBeam возле часов, нажмите «Share to TV» и введите этот код.</string>
-    <string name="ready_pc">Нажмите Ctrl+Alt+T на %s, чтобы показать его экран здесь.</string>
+    <string name="pc_hint">На компьютере откройте DeskBeam возле часов, нажмите «Подключить» и введите этот код.</string>
+    <string name="ready_pc">Чтобы показать здесь экран %s, нажмите на нём в DeskBeam «Начать показ».</string>
     <string name="update">Обновить до %s</string>
     <string name="updating">Обновляю… %d%%</string>
     <string name="update_failed">Не удалось обновить. Ещё раз</string>
+    <string name="numbers">%1$d кадров/с   %2$dp   %3$.0f Мбит/с   обработка %4$.0f мс   Wi-Fi +%5$.0f мс</string>
     <string name="erase">Стереть</string>
 </resources>

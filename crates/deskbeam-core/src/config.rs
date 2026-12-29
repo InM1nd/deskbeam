@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::Hotkey;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PairedMac {
@@ -72,6 +74,52 @@ pub struct Config {
     pub paired_tvs: Vec<PairedMac>,
     /// The PC's sound goes to the TV with the picture.
     pub tv_sound: bool,
+    /// ... and the PC itself is silent meanwhile.
+    pub tv_mute_pc: bool,
+    /// `\\.\DISPLAYn` shown on the TV; None = the primary one. Only ever what the user picked.
+    pub tv_monitor: Option<String>,
+    #[serde(flatten)]
+    pub tv_picture: Picture,
+    /// Frame rate and the like over the picture.
+    pub tv_stats: bool,
+    /// Starts and stops sharing to the TV, see [`Hotkey`].
+    pub tv_hotkey: String,
+    /// `ru`, `en`, or empty for the language of Windows.
+    pub language: String,
+}
+
+/// What the picture on a TV costs and how it looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picture {
+    /// Lines at most: 1080, 1440 or 2160. The picture is never made larger than the screen it comes from.
+    #[serde(rename = "tvHeight")]
+    pub height: u32,
+    #[serde(rename = "tvMbps")]
+    pub mbps: u32,
+    /// The encoder's finest mode instead of its quick one.
+    #[serde(rename = "tvFine")]
+    pub fine: bool,
+}
+
+impl Picture {
+    pub const HEIGHTS: [u32; 3] = [1080, 1440, 2160];
+    pub const MBPS: std::ops::RangeInclusive<u32> = 10..=100;
+    pub const GAME: Picture = Picture { height: 1440, mbps: 30, fine: false };
+    pub const QUALITY: Picture = Picture { height: 2160, mbps: 90, fine: true };
+    pub const WEAK_WIFI: Picture = Picture { height: 1080, mbps: 15, fine: false };
+
+    /// As it comes out of a screen with this many lines: the smallest height that already covers it.
+    pub fn on(self, lines: u32) -> Picture {
+        let most = Self::HEIGHTS.into_iter().find(|h| *h >= lines).unwrap_or(2160);
+        Picture { height: self.height.min(most), ..self }
+    }
+}
+
+impl Default for Picture {
+    fn default() -> Self {
+        Picture::GAME
+    }
 }
 
 impl Default for Config {
@@ -90,6 +138,12 @@ impl Default for Config {
             allow_open_pc: true,
             paired_tvs: Vec::new(),
             tv_sound: true,
+            tv_mute_pc: false,
+            tv_monitor: None,
+            tv_picture: Picture::default(),
+            tv_stats: false,
+            tv_hotkey: Hotkey::default().to_string(),
+            language: String::new(),
         }
     }
 }
@@ -110,6 +164,12 @@ impl Config {
         if c.manual_host.as_deref().is_some_and(|h| h.trim().is_empty()) {
             c.manual_host = None;
         }
+        let p = &mut c.tv_picture;
+        if !Picture::HEIGHTS.contains(&p.height) {
+            p.height = Picture::default().height;
+        }
+        p.mbps = p.mbps.clamp(*Picture::MBPS.start(), *Picture::MBPS.end());
+        c.tv_hotkey = c.tv_hotkey.parse::<Hotkey>().unwrap_or_default().to_string();
         c
     }
 
@@ -190,7 +250,7 @@ mod tests {
         let c = Config::from_json(&V020.replace(r#""lastPort": 57820"#, r#""lastPort": 57820, "protocol": 3"#));
         assert_eq!(c.paired_macs.len(), 1);
         let json = c.to_json();
-        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard", "allowOpenPc", "protocol", "pairedTvs", "tvSound"] {
+        for key in ["clientId", "pairedMacs", "deviceId", "encryptedSecret", "lastHost", "lastPort", "preferredMonitorDeviceName", "startFullscreen", "swapCtrlCmd", "autoUpdateCheck", "fillMode", "muted", "syncClipboard", "allowOpenPc", "protocol", "pairedTvs", "tvSound", "tvMutePc", "tvMonitor", "tvHeight", "tvMbps", "tvFine", "tvStats", "tvHotkey", "language"] {
             assert!(json.contains(&format!("\"{key}\"")), "missing {key}");
         }
         assert_eq!(Config::from_json(&json), c);
@@ -204,6 +264,19 @@ mod tests {
         assert_eq!(c.paired_tvs.len(), 1);
         assert!(c.find_paired("0a1b2c3d4e5f").is_none());
         assert!(Config::from_json(V020).tv_sound, "missing key defaults to on");
+    }
+
+    #[test]
+    fn picture_settings() {
+        let c = Config::from_json(V020);
+        assert_eq!((c.tv_picture, c.tv_hotkey.as_str(), c.tv_monitor.is_none()), (Picture::GAME, "Ctrl+Alt+T", true), "missing keys");
+        let c = Config::from_json(r#"{"tvHeight":999,"tvMbps":5000,"tvFine":true,"tvHotkey":"T"}"#);
+        assert_eq!(c.tv_picture, Picture { height: 1440, mbps: 100, fine: true });
+        assert_eq!(c.tv_hotkey, "Ctrl+Alt+T", "a bare letter would be taken from every program");
+        assert_eq!(Picture::QUALITY.on(1440).height, 1440);
+        assert_eq!(Picture::QUALITY.on(1600).height, 2160);
+        assert_eq!(Picture::GAME.on(768).height, 1080);
+        assert_eq!(Picture::WEAK_WIFI.on(2160), Picture::WEAK_WIFI);
     }
 
     #[test]
