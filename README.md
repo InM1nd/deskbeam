@@ -113,8 +113,8 @@ Updates: when a newer release is out, the app shows **Update to …**. The first
 
 Shows this PC's main monitor on a TV with the DeskBeam app, picture and sound. It works without a Mac.
 
-1. Once: on the TV open DeskBeam and choose **Connect a PC**. On the PC right-click the tray icon, choose **Share screen to a TV…** and enter the code from the TV.
-2. From then on: open DeskBeam on the TV and press **`Ctrl+Alt+T`** on the PC, also from inside a game. The same keys, the tray menu or **Back** on the TV stop it. If the TV app is not open yet, the PC waits for it for two minutes.
+1. Once: on the TV open DeskBeam and choose **Connect a PC**. On the PC double-click the tray icon, press **Share to TV** and enter the code from the TV. The picture appears right away.
+2. From then on: open DeskBeam on the TV and press **Share to TV** or **`Ctrl+Alt+T`** on the PC, the keys also from inside a game. The same keys, the tray menu or **Back** on the TV stop it. If the TV app is not open yet, the PC waits for it for two minutes.
 
 - **Always the main monitor**, whatever is in front, so a second monitor with your messages never ends up on the TV.
 - **60 frames a second, at most 1440p.** Mouse, wheel and gamepad stay on the PC; nothing is controlled from the TV.

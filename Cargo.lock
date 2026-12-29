@@ -243,7 +243,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deskbeam-core"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "deskbeam-win"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.22.1",
  "deskbeam-core",

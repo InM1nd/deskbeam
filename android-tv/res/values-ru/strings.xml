@@ -16,7 +16,7 @@
     <string name="other_mac">Другой Mac</string>
     <string name="add_pc">Подключить компьютер</string>
     <string name="pc_title">Подключение компьютера с Windows</string>
-    <string name="pc_hint">На компьютере нажмите правой кнопкой на DeskBeam возле часов, выберите «Share screen to a TV…» и введите этот код.</string>
+    <string name="pc_hint">На компьютере откройте DeskBeam возле часов, нажмите «Share to TV» и введите этот код.</string>
     <string name="ready_pc">Нажмите Ctrl+Alt+T на %s, чтобы показать его экран здесь.</string>
     <string name="update">Обновить до %s</string>
     <string name="updating">Обновляю… %d%%</string>

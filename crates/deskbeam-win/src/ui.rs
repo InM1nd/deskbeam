@@ -95,8 +95,8 @@ pub enum UiEvent {
     TvFailed(String),
     TvsDiscovered(Vec<Endpoint>),
     OpenTvPairDialog,
-    /// Ctrl+Alt+T.
-    TvHotKey,
+    /// Ctrl+Alt+T, or the button in Settings.
+    ToggleTv,
 }
 
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);

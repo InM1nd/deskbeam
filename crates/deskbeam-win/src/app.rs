@@ -115,7 +115,7 @@ pub fn run() {
     let tray = Tray::new(hwnd);
 
     let cfg = store.get();
-    if cfg.paired_macs.is_empty() {
+    if cfg.paired_macs.is_empty() && cfg.paired_tvs.is_empty() {
         ui::post(UiEvent::OpenPairDialog); // first run: guide straight to pairing
     }
     if cfg.auto_update_check {
@@ -220,8 +220,9 @@ impl App {
         self.tray.balloon(title, text, false);
     }
 
-    fn open_settings(&self) {
+    fn open_settings(&mut self) {
         dialogs::open_settings(self.store.clone(), self.status, &self.status_text, &self.codecs);
+        self.show_status();
     }
 
     /// Clipboard sync is on and a Mac is authenticated.
@@ -243,12 +244,13 @@ impl App {
 
     /// The tray shows the TV while there is something to say about it, the Mac otherwise.
     fn show_status(&mut self) {
-        let (state, text) = match &self.tv_state {
-            tv::State::Off => (tray_state(self.status), self.status_text.clone()),
-            tv::State::Waiting(name) => (tray_state(self.status), format!("Open DeskBeam on {name}")),
-            tv::State::Sharing(name) => (TrayState::Streaming, format!("Sharing the screen to {name}")),
+        let (status, text, button) = match &self.tv_state {
+            tv::State::Off => (self.status, self.status_text.clone(), "Share to TV"),
+            tv::State::Waiting(name) => (self.status, format!("Open DeskBeam on {name}"), "Cancel"),
+            tv::State::Sharing(name) => (Status::Streaming, format!("Sharing the screen to {name}"), "Stop sharing"),
         };
-        self.tray.update(state, &text);
+        self.tray.update(tray_state(status), &text);
+        dialogs::settings_status(status, &text, button);
     }
 
     fn check_updates(&mut self, interactive: bool) {
@@ -266,7 +268,6 @@ impl App {
         match ev {
             UiEvent::Status(status, text) => {
                 self.status = status;
-                dialogs::settings_status(status, &text);
                 self.status_text = text;
                 self.show_status();
             }
@@ -301,7 +302,7 @@ impl App {
                 // Over a game the dialog may stay behind.
                 self.balloon("Pair with your TV", "On the TV open DeskBeam and choose Connect a PC, then enter its code here.", Some(BalloonAction::OpenTvPair));
             }
-            UiEvent::TvHotKey => {
+            UiEvent::ToggleTv => {
                 let _ = self.tv.send(tv::Cmd::Toggle);
             }
             UiEvent::StreamStarted(info) => {
@@ -343,8 +344,6 @@ impl App {
             UiEvent::TrayDoubleClick => {
                 if viewer::is_open() {
                     viewer::bring_to_front();
-                } else if self.store.get().paired_macs.is_empty() || self.status == Status::PairingRequired {
-                    self.open_pair();
                 } else {
                     self.open_settings();
                 }
@@ -471,7 +470,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 as i32 == TV_HOTKEY => {
-            ui::post(UiEvent::TvHotKey);
+            ui::post(UiEvent::ToggleTv);
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {

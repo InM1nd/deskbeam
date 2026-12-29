@@ -119,10 +119,14 @@ impl Tv {
                 }
                 Cmd::Pair { host, port, code } => {
                     let (ok, message) = match self.pair(&host, port, &code).await {
-                        Ok(name) => (true, format!("Paired with {name}. Ctrl+Alt+T starts and stops sharing.")),
+                        Ok(name) => (true, format!("Paired with {name}. Ctrl+Alt+T stops and starts sharing.")),
                         Err(e) => (false, e),
                     };
                     ui::post(UiEvent::PairResult { ok, message });
+                    // Pairing was only the way there.
+                    if ok && !self.share().await {
+                        return;
+                    }
                 }
                 Cmd::Sound(on) => self.sound.store(on, Ordering::Relaxed),
             }

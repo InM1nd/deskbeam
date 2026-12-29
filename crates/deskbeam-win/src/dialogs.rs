@@ -51,6 +51,7 @@ const ID_UPDATES: i32 = 29;
 const ID_PAIR_MAC: i32 = 30;
 const ID_OPEN_PC: i32 = 32;
 const ID_HEADLINE: i32 = 31;
+const ID_TV: i32 = 33;
 const ID_FORGET: i32 = 100; // + paired Mac index
 const ID_MAC_ROW: i32 = 200; // + paired Mac index
 const CLOSE_TIMER: usize = 1;
@@ -786,8 +787,8 @@ pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codec
     f.card(20.0, 20.0, 680.0, 84.0);
     f.dot = Some((44.0, 46.0, status_color(status)));
     f.label(ID_HEADLINE, 60.0, 32.0, 380.0, 28.0, status_text, Text::Heading, palette::TEXT);
-    f.button(ID_PAIR_MAC, false, "Pair Mac", 464.0, 46.0, 100.0, 34.0, palette::CARD);
-    f.button(ID_UPDATES, false, "Check updates", 572.0, 46.0, 112.0, 34.0, palette::CARD);
+    f.button(ID_TV, true, "Share to TV", 448.0, 46.0, 128.0, 34.0, palette::CARD);
+    f.button(ID_PAIR_MAC, false, "Pair Mac", 584.0, 46.0, 100.0, 34.0, palette::CARD);
 
     // Display card
     f.card(20.0, 116.0, 334.0, 270.0);
@@ -837,7 +838,8 @@ pub fn open_settings(store: Arc<Store>, status: Status, status_text: &str, codec
     let manual = f.field(ID_MANUAL, 36.0, manual_y + 20.0, 648.0, 34.0, cfg.manual_host.as_deref().unwrap_or(""), "192.168.1.42:57820 or my-mac.tailnet.ts.net", 0, false);
 
     // Footer
-    f.label(0, 24.0, footer_y, 300.0, 36.0, &format!("DeskBeam v{} · MIT", crate::VERSION), Text::Small, palette::MUTED);
+    f.label(0, 24.0, footer_y, 200.0, 36.0, &format!("DeskBeam v{} · MIT", crate::VERSION), Text::Small, palette::MUTED);
+    f.button(ID_UPDATES, false, "Check updates", 372.0, footer_y, 112.0, 36.0, palette::BG);
     f.button(ID_CANCEL, false, "Cancel", 492.0, footer_y, 96.0, 36.0, palette::BG);
     f.button(ID_OK, true, "Save", 596.0, footer_y, 104.0, 36.0, palette::BG);
 
@@ -854,9 +856,10 @@ fn with_settings<R>(f: impl FnOnce(&mut SettingsDialog) -> R) -> Option<R> {
     SETTINGS.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-/// Live connection status for the Settings status card.
-pub fn settings_status(status: Status, text: &str) {
+/// Live status for the Settings status card, and what its TV button does now.
+pub fn settings_status(status: Status, text: &str, tv_button: &str) {
     with_settings(|d| {
+        d.form.set_ctl_text(ID_TV, tv_button);
         d.form.dot = d.form.dot.map(|(x, y, _)| (x, y, status_color(status)));
         d.form.set_label(ID_HEADLINE, text, palette::TEXT);
         d.form.invalidate();
@@ -993,7 +996,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_CANCEL => close_settings(),
                     ID_UPDATES => ui::post(UiEvent::CheckForUpdates { interactive: true }),
                     ID_PAIR_MAC => ui::post(UiEvent::OpenPairDialog),
-                    ID_FULLSCREEN | ID_FILL | ID_SWAP | ID_CLIPBOARD | ID_AUTOSTART | ID_AUTOUPDATE => {
+                    ID_TV => ui::post(UiEvent::ToggleTv),
+                    ID_FULLSCREEN | ID_FILL | ID_SWAP | ID_CLIPBOARD | ID_AUTOSTART | ID_AUTOUPDATE | ID_OPEN_PC => {
                         with_settings(|d| d.form.flip(id));
                     }
                     _ if (ID_FORGET..ID_FORGET + 8).contains(&id) => {
